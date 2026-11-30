@@ -242,13 +242,14 @@ def unwrap_lines(text: str) -> str:
     broken = lambda l: len(l) >= typical * 0.7 and l.rstrip()[-1] not in _SENT_END
     if sum(broken(l) for l in body) < 0.6 * len(body):
         return text
-    out = []
+    out, prev = [], ""
     for line in lines:
-        if out and out[-1].strip() and line.strip() and broken(out[-1]):
+        if out and prev.strip() and line.strip() and broken(prev):
             glue = "" if HAN.match(out[-1].rstrip()[-1]) or HAN.match(line.lstrip()[0]) else " "
             out[-1] = out[-1].rstrip() + glue + line.lstrip()
         else:
             out.append(line)
+        prev = line
     return "\n".join(out)
 
 
@@ -422,11 +423,12 @@ _ILLUSTRATION = re.compile(r"\[Illustration[^\]]{0,400}\]\n?")
 _ITALIC = re.compile(r"(?<![A-Za-z0-9_])_([^_\n]{1,80})_(?![A-Za-z0-9_])")
 _BLOCKS = re.compile(r"\n[ \t　]*\n\s*")
 _HEADING = re.compile(r"\s*(?:(?:CHAPTER|Chapter|BOOK|Book|PART|Part|VOLUME|Volume|LETTER|ACT|SCENE)\s+[IVXLCDM\d]+\b|[IVXLC]+\.\s*$|第[〇零一二三四五六七八九十百千两\d]+[章回卷节篇部集折出]|卷[之第]?[〇零一二三四五六七八九十百千\d]+)")
-_SENTENCE_END = re.compile(r"[。！？!?；;](?=[^”’」』）)]|$)|\.(?=\s)")
+_BOOK_SENTENCE_END = re.compile(r"[。！？!?；;](?=[^”’」』）)]|$)|\.(?=\s)")
 
 
 def strip_gutenberg(text: str) -> str:
     """去掉古腾堡的开头声明、结尾声明、制作人署名、插图占位和表示斜体的下划线。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     head = None
     for head in _START.finditer(text, 0, len(text) // 3):
         pass  # 取前三分之一里最后一个开头标记
@@ -449,7 +451,7 @@ def _pieces(block: str, limit: int) -> list[str]:
         return [piece for line in block.split("\n") for piece in _pieces(line, limit)]
     out, start = [], 0
     while len(block) - start > limit:
-        ends = [m.end() for m in _SENTENCE_END.finditer(block, start, start + limit)]
+        ends = [m.end() for m in _BOOK_SENTENCE_END.finditer(block, start, start + limit)]
         cut = ends[-1] if ends and ends[-1] - start >= limit // 4 else start + limit
         out.append(block[start:cut])
         start = cut
@@ -462,6 +464,7 @@ def split_book(text: str, max_chars: int) -> list[str]:
 
     太短的结尾并到前一篇里（所以最后一篇可能略超上限）。
     """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     docs, current, size = [], [], 0
     for block in _BLOCKS.split(text.strip()):
         for piece in _pieces(block, max_chars):

@@ -83,7 +83,8 @@ def sample_group(model: LanguageModel, fmt: ChatFormat, messages: list[dict], n:
 
 
 def run_agent(model: LanguageModel, fmt: ChatFormat, messages: list[dict], env, max_new: int, max_turns: int = 4,
-              temperature: float = 1.0, top_k: int | None = None, generator: torch.Generator | None = None) -> Episode:
+              temperature: float = 1.0, top_k: int | None = None, generator: torch.Generator | None = None,
+              fast: bool | None = None) -> Episode:
     """带工具的多轮：模型写一轮；里面有工具调用就交给 env 执行，把结果作为 tool 一轮接回去，再让模型往下写。
     没有工具调用、写满轮数、或者超出长度时结束。env.call(name, arguments) 返回工具结果的文字。"""
     device = next(model.parameters()).device
@@ -94,7 +95,8 @@ def run_agent(model: LanguageModel, fmt: ChatFormat, messages: list[dict], env, 
         room = min(max_new, model.cfg.max_seq_len - len(ids))
         if room <= 0:
             break
-        out = generate(model, torch.tensor([ids], device=device), room, temperature=temperature, top_k=top_k, eos_id=fmt.end, generator=generator)
+        out = generate(model, torch.tensor([ids], device=device), room, temperature=temperature, top_k=top_k, eos_id=fmt.end,
+                       generator=generator, fast=fast)
         resp, done = cut_at(out[0, len(ids):].tolist(), fmt.end)
         ids, learn = ids + resp, learn + [1] * len(resp)
         text, calls, broken = fmt.parse_turn(resp,allow_plain_calls=True)

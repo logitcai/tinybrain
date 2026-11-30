@@ -307,12 +307,15 @@ def agent_pool(rnd: random.Random, n: int) -> list[dict]:
         pool = []
         for d in docs:
             title, _, body = d.partition("\n")
-            m = years.search(body)
+            excerpt = body[:1500]
+            m = years.search(excerpt)
             if m and 2 <= len(title) <= 20:
-                pool.append((title, body[:1500], int(m.group(1))))
+                pool.append((title, excerpt, int(m.group(1))))
         i = 0
         while len(out) < n and i + 3 <= len(pool):
             group, i = pool[i:i + 3], i + 3
+            if len({t for t, _, _ in group}) < 3:
+                continue
             documents = [{"title": t, "text": b} for t, b, _ in group]
             rnd.shuffle(documents)
             (t1, _, y1), (t2, _, y2) = group[0], group[1]
@@ -342,6 +345,9 @@ def _sig(text: str) -> str:
     return normalize(text or "")[-200:]
 
 
+_LUXUN_PREFIX = "用鲁迅的笔法续写下面这段文字：\n"
+
+
 def sft_signatures() -> set[str]:
     """SFT 语料里所有问题的指纹（去掉标点、空白后的最后 200 个字），拿来保证 RL 题和评测题模型在 SFT 时没见过。"""
     sigs = set()
@@ -349,8 +355,12 @@ def sft_signatures() -> set[str]:
         if f.stem == "sft_heldout":
             continue
         for msgs in pq.read_table(f, columns=["messages"]).column("messages").to_pylist():
-            first = next((m["content"] for m in msgs if m["role"] == "user"), "")
-            sigs.add(_sig(first))
+            for m in msgs:
+                if m["role"] == "user" and m.get("content"):
+                    content = m["content"]
+                    sigs.add(_sig(content))
+                    if content.startswith(_LUXUN_PREFIX):
+                        sigs.add(_sig(content[len(_LUXUN_PREFIX):]))
     return sigs
 
 
@@ -378,7 +388,14 @@ def build(seed: int = 0, scale: float = 1.0) -> dict:
                 unique.append(t)
         rnd.shuffle(unique)
         if kind == "code" and code_eval:
-            eval_part = [t for t in code_eval if _sig(t["_key"]) not in seen][:EVAL[kind]]
+            eval_candidates = []
+            for t in code_eval:
+                s = _sig(t["_key"])
+                if s and s not in seen:
+                    seen.add(s)
+                    eval_candidates.append(t)
+            rnd.shuffle(eval_candidates)
+            eval_part = eval_candidates[:EVAL[kind]]
             train_part = unique[:sizes[kind]]
         else:
             eval_part, train_part = unique[:EVAL[kind]], unique[EVAL[kind]:EVAL[kind] + sizes[kind]]

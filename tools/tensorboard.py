@@ -57,7 +57,7 @@ class MetricBridge:
         native_step=int(record['step']);step=native_step
         if self.lineage:
             args=self.config.get('train',{})
-            tokens=record.get('tokens',native_step*args.get('batch_size',16)*args.get('grad_accum',1)*args.get('seq_len',2048))
+            tokens=record.get('tokens',native_step*args.get('batch_size',16)*args.get('grad_accum',1)*args.get('world_size',1)*args.get('seq_len',2048))
             trained_tokens=self.lineage['source_tokens']+tokens
             step=trained_tokens//32768
             self.writer.add_scalar('progress/stage_step',native_step,step)
@@ -87,15 +87,18 @@ class MetricBridge:
             self.config=json.loads(config_file.read_text(encoding='utf-8'));self.config_stamp=config_file.stat().st_mtime_ns
         if not self.source.exists():
             return 0
+        if self.source.stat().st_size < self.offset:
+            self.offset = self.last_step = 0
         count = 0
-        with self.source.open(encoding="utf-8") as source:
+        with self.source.open("rb") as source:
             source.seek(self.offset)
             while True:
                 position = source.tell()
-                line = source.readline()
-                if not line or not line.endswith("\n"):
+                raw = source.readline()
+                if not raw or not raw.endswith(b"\n"):
                     self.offset = position
                     break
+                line = raw.decode("utf-8")
                 if line.strip():
                     self._record(json.loads(line))
                     count += 1

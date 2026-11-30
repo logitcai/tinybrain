@@ -6,21 +6,23 @@ import re
 
 from .math import last_boxed
 
-_SAID = re.compile(r"(?:正确答案|最终答案|答案|应选|选择|选项|选|(?i:the answer is|answer))\s*(?:是|为|:|：)?\s*[（(]?\s*([A-J])\s*[）)]?(?![A-Za-z])")
+_SAID = re.compile(r"(?:正确答案|最终答案|答案|应选|选择|选|(?i:the answer is|answer))\s*(?:是|为|:|：)?\s*[（(]?\s*([A-Ja-j])\s*[）)]?(?![A-Za-z])(?!\s+[a-z])")
 _AT_END = re.compile(r"(?<![A-Za-z])[（(]?([A-J])[）)]?[。.]?\s*$")
+_WRAP = re.compile(r"\\(?:text|mathrm|mathbf)\{([^}]*)\}")
 
 
 def extract_choice(text: str) -> str | None:
     boxed = last_boxed(text)
     if boxed is not None:
-        m = re.fullmatch(r"\s*[（(]?([A-J])[）)]?\s*", boxed)
+        inner = _WRAP.sub(r"\1", boxed)
+        m = re.fullmatch(r"\s*[（(]?([A-Ja-j])[）)]?\s*", inner)
         if m:
-            return m.group(1)
+            return m.group(1).upper()
     said = _SAID.findall(text)
     if said:
-        return said[-1]
+        return said[-1].upper()
     m = _AT_END.search(text)
-    return m.group(1) if m else None
+    return m.group(1).upper() if m else None
 
 
 def reward(episode, task) -> float:

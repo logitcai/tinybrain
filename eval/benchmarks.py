@@ -21,10 +21,11 @@ from pathlib import Path
 
 import torch
 
+from inference.artifact import tokenizer_path
 from inference.generate import DEFAULT_TEMPERATURE, DEFAULT_TOP_K, generate, prompt_ids, sampling_generator
 from inference.template import ChatFormat
 from inference.tokenizer import DEFAULT_MODEL, Tokenizer
-from training.trainer_utils import load_model, pick_device
+from training.trainer_utils import autocast, load_model, pick_device, setup_device
 from training.rewards.math import extract_answer, same_answer
 from training.rollout import sample_group
 
@@ -59,11 +60,12 @@ def read_choices(zip_path: Path, split: str) -> list[dict]:
 def read_gsm8k(path: Path) -> list[dict]:
     """标准答案在解答的「#### 」后面；解答里的 <<算式>> 是给计算器的标注，去掉。"""
     out = []
-    for line in open(path, encoding="utf-8"):
-        if line.strip():
-            row = json.loads(line)
-            solution, _, answer = row["answer"].rpartition("####")
-            out.append(dict(question=row["question"].strip(), solution=re.sub(r"<<[^>]*>>", "", solution).strip(), answer=answer.strip().replace(",", "")))
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                solution, _, answer = row["answer"].rpartition("####")
+                out.append(dict(question=row["question"].strip(), solution=re.sub(r"<<[^>]*>>", "", solution).strip(), answer=answer.strip().replace(",", "")))
     return out
 
 
@@ -87,7 +89,8 @@ def load(bench: str, part: str = "test", bench_dir: Path = BENCH_DIR) -> list[di
     path = Path(bench_dir) / f"{bench}_{part}.jsonl"
     if not path.exists():
         raise FileNotFoundError(f"没有 {path}，先跑 python -m eval.benchmarks prepare")
-    return [json.loads(l) for l in open(path, encoding="utf-8")]
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f]
 
 
 def _choice_block(item: dict, with_answer: bool) -> str:
@@ -116,23 +119,33 @@ def choice_accuracy(model, fmt: ChatFormat, items: list[dict], dev: list[dict], 
     by_subject_dev = {}
     for d in dev:
         by_subject_dev.setdefault(d["subject"], []).append(d)
+    was_training = model.training
+    prev_backends = [b.attn.backend for b in getattr(model, "blocks", ())]
+    for b in getattr(model, "blocks", ()):
+        b.attn.backend = "sdpa"
     model.eval()
     right, skipped, per_subject = 0, 0, {}
-    for item in items:
-        examples = by_subject_dev.get(item["subject"], [])[:shots]
-        ids = choice_prompt(item, examples, fmt, chat)
-        while len(ids) > model.cfg.max_seq_len and examples:
-            examples = examples[:-1]
+    try:
+        for item in items:
+            examples = by_subject_dev.get(item["subject"], [])[:shots]
             ids = choice_prompt(item, examples, fmt, chat)
-        if len(ids) > model.cfg.max_seq_len:
-            skipped += 1
-            continue
-        logits = model(torch.tensor([ids], device=device)).logits[0, -1]
-        ok = LETTERS[int(logits[letter_ids].argmax())] == item["answer"]
-        right += ok
-        s = per_subject.setdefault(item["subject"], [0, 0])
-        s[0] += ok
-        s[1] += 1
+            while len(ids) > model.cfg.max_seq_len and examples:
+                examples = examples[:-1]
+                ids = choice_prompt(item, examples, fmt, chat)
+            if len(ids) > model.cfg.max_seq_len:
+                skipped += 1
+                continue
+            with autocast(device):
+                logits = model(torch.tensor([ids], device=device)).logits[0, -1].float()
+            ok = LETTERS[int(logits[letter_ids].argmax())] == item["answer"]
+            right += ok
+            s = per_subject.setdefault(item["subject"], [0, 0])
+            s[0] += ok
+            s[1] += 1
+    finally:
+        for b, backend in zip(getattr(model, "blocks", ()), prev_backends):
+            b.attn.backend = backend
+        model.train(was_training)
     n = len(items) - skipped
     return dict(n=n, skipped=skipped, acc=round(right / max(1, n), 4),
                 by_subject={k: round(r / t, 4) for k, (r, t) in sorted(per_subject.items())})
@@ -147,23 +160,28 @@ def gsm8k_accuracy(model, fmt: ChatFormat, items: list[dict], dev: list[dict], s
                    temperature: float = DEFAULT_TEMPERATURE, top_k: int | None = DEFAULT_TOP_K, seed: int = 0) -> dict:
     device = next(model.parameters()).device
     generator = sampling_generator(device, seed)
+    was_training = model.training
+    model.eval()
     right, skipped = 0, 0
-    for item in items:
-        if chat:
-            messages = [{"role": "user", "content": _gsm8k_shots(dev[:shots]) + item["question"] + GSM8K_HINT}]
-            if len(fmt.prompt(messages)) + 16 > model.cfg.max_seq_len:
-                skipped += 1
-                continue
-            text = sample_group(model, fmt, messages, 1, max_new, temperature=temperature, top_k=top_k, generator=generator)[0].text
-        else:
-            prompt = prompt_ids(fmt.tok, _gsm8k_shots(dev[:shots]) + f"问题：{item['question']}\n解答：")
-            if len(prompt) + 16 > model.cfg.max_seq_len:
-                skipped += 1
-                continue
-            out = generate(model, torch.tensor([prompt], device=device), max_new, temperature=temperature,
-                           top_k=top_k, eos_id=fmt.tok.eos_id, generator=generator)
-            text = fmt.tok.decode(out[0, len(prompt):].tolist()).split("\n\n问题：")[0]
-        right += same_answer(extract_answer(text), item["answer"])
+    try:
+        for item in items:
+            if chat:
+                messages = [{"role": "user", "content": _gsm8k_shots(dev[:shots]) + item["question"] + GSM8K_HINT}]
+                if len(fmt.prompt(messages)) + 16 > model.cfg.max_seq_len:
+                    skipped += 1
+                    continue
+                text = sample_group(model, fmt, messages, 1, max_new, temperature=temperature, top_k=top_k, generator=generator)[0].text
+            else:
+                prompt = prompt_ids(fmt.tok, _gsm8k_shots(dev[:shots]) + f"问题：{item['question']}\n解答：")
+                if len(prompt) + 16 > model.cfg.max_seq_len:
+                    skipped += 1
+                    continue
+                out = generate(model, torch.tensor([prompt], device=device), max_new, temperature=temperature,
+                               top_k=top_k, eos_id=fmt.tok.eos_id, generator=generator)
+                text = fmt.tok.decode(out[0, len(prompt):].tolist()).split("\n\n问题：")[0]
+            right += same_answer(extract_answer(text), item["answer"])
+    finally:
+        model.train(was_training)
     n = len(items) - skipped
     return dict(n=n, skipped=skipped, acc=round(right / max(1, n), 4))
 
@@ -206,8 +224,10 @@ def main(argv=None):
         print(json.dumps(prepare(), ensure_ascii=False))
         return
     device = pick_device(args.device)
+    setup_device(device)
     model = load_model(Path(args.ckpt), device).eval()
-    report = run_benchmarks(model, ChatFormat(Tokenizer(DEFAULT_MODEL)), args.bench, args.limit, args.shots, args.chat, max_new=args.max_new,
+    tok = Tokenizer(tokenizer_path(args.ckpt, DEFAULT_MODEL))
+    report = run_benchmarks(model, ChatFormat(tok), args.bench, args.limit, args.shots, args.chat, max_new=args.max_new,
                             temperature=args.temperature, top_k=args.top_k, seed=args.seed)
     for bench, r in report.items():
         print(f"{bench:<6} 准确率 {r['acc']:.2%}（{r['n']} 道，跳过 {r['skipped']} 道）")

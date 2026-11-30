@@ -49,7 +49,7 @@ def capture_checkpoint(source,destination,target_tokens):
     state=torch.load(pending,map_location='cpu',mmap=True,weights_only=False)
     progress=state.get('training_progress') or {}
     config=state.get('train_config') or {}
-    rows=progress.get('consumed_rows',state['step']*config.get('batch_size',16)*config.get('grad_accum',1))
+    rows=progress.get('consumed_rows',state['step']*config.get('batch_size',16)*config.get('grad_accum',1)*config.get('world_size',1))
     tokens=rows*progress.get('seq_len',config.get('seq_len',2048))
     if tokens<target_tokens:
         del state;pending.unlink();return None
@@ -269,14 +269,14 @@ def anneal_from_snapshot(source, data, out, tokens, batch_size, grad_accum=1, tr
     state=load_checkpoint(Path(source),torch.device('cpu'),mmap=True)
     config=state['train_config'];progress=state.get('training_progress') or {}
     seq_len=progress.get('seq_len',config['seq_len'])
-    rows=progress.get('consumed_rows',state['step']*config['batch_size']*config.get('grad_accum',1))
-    reference=progress.get('schedule_reference_rows',config['batch_size']*config.get('grad_accum',1))
+    rows=progress.get('consumed_rows',state['step']*config['batch_size']*config.get('grad_accum',1)*config.get('world_size',1))
+    reference=progress.get('schedule_reference_rows',config['batch_size']*config.get('grad_accum',1)*config.get('world_size',1))
     total=progress.get('schedule_total_steps',state.get('total_steps'))
     if not total:raise ValueError('Source checkpoint does not identify the original LR schedule')
     rate_state=load_checkpoint(Path(lr_reference),torch.device('cpu'),mmap=True) if lr_reference else state
     rate_config=rate_state['train_config'];rate_progress=rate_state.get('training_progress') or {}
-    rate_rows=rate_progress.get('consumed_rows',rate_state['step']*rate_config['batch_size']*rate_config.get('grad_accum',1))
-    rate_reference=rate_progress.get('schedule_reference_rows',rate_config['batch_size']*rate_config.get('grad_accum',1))
+    rate_rows=rate_progress.get('consumed_rows',rate_state['step']*rate_config['batch_size']*rate_config.get('grad_accum',1)*rate_config.get('world_size',1))
+    rate_reference=rate_progress.get('schedule_reference_rows',rate_config['batch_size']*rate_config.get('grad_accum',1)*rate_config.get('world_size',1))
     rate_total=rate_progress.get('schedule_total_steps',rate_state.get('total_steps'))
     if not rate_total:raise ValueError('LR reference lacks its schedule horizon')
     warmup=rate_progress.get('schedule_warmup_steps',rate_config.get('warmup_steps',100))
@@ -399,6 +399,8 @@ def run_pipeline(plan_path,poll_seconds=15):
             while not result_path.exists():
                 worker=json.loads(worker_path.read_text())
                 if not process_live(worker):
+                    if result_path.exists():
+                        break
                     raise RuntimeError(f"Stage worker is terminal without a result; inspect before retry: {stage['id']}")
                 write_json(status_path,dict(phase='running',stage=stage['id'],worker=worker,checked_at=time.time()))
                 time.sleep(poll_seconds)

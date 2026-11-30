@@ -146,12 +146,19 @@ def train(args) -> dict:
         for step in range(start_step, steps):
             scale = lr_scale(step, steps, args.warmup_steps, args.final_lr_frac)
             set_lr_scale(optimizers, scale * args.lr_mult)
+            micro_batches = [train_data.ordered_batch(args.batch_size, seq_len, index=step * args.grad_accum + micro, seed=args.seed, device=device)
+                             for micro in range(args.grad_accum)]
+            micro_counts = [int((y != -1).sum()) for _, y in micro_batches]
+            step_tokens = sum(micro_counts)
+            learned += step_tokens
+            if step_tokens == 0:
+                continue
             loss_total = None
-            for micro in range(args.grad_accum):
-                x, y = train_data.ordered_batch(args.batch_size, seq_len, index=step * args.grad_accum + micro, seed=args.seed, device=device)
-                learned += int((y != -1).sum())
+            for (x, y), n in zip(micro_batches, micro_counts):
+                if not n:
+                    continue
                 with autocast(device):
-                    loss = forward(x, y, return_logits=False).loss / args.grad_accum
+                    loss = forward(x, y, return_logits=False).loss * (n / step_tokens)
                 loss.backward()
                 loss_total = loss.detach() if loss_total is None else loss_total + loss.detach()
             loss_value = loss_total.item()

@@ -316,18 +316,21 @@ class Curator:
         if self.db.execute("SELECT 1 FROM seen WHERE key=?", (key,)).fetchone():
             self.rejected["duplicate"] += 1
             return
-        if self.full(bucket) and not forced_val:
+        group = (row.get("metadata") or {}).get("source_paper") if isinstance(row.get("metadata"), dict) else None
+        is_val = (forced_val or key in self.protected_prompts
+                  or (group is not None and group in self.protected_groups)
+                  or int(key[:12], 16) % self.recipe["validation_modulus"] == 0)
+        if self.full(bucket) and not is_val:
+            self.rejected["pool_cap"] += 1
             return
         ids = self.fmt.encode(messages, "all")[0] + [self.tok.eos_id]
         if len(ids) > self.recipe["filters"]["max_dialogue_tokens"]:
             self.rejected["dialogue_too_long"] += 1
             return
-        group = (row.get("metadata") or {}).get("source_paper") if isinstance(row.get("metadata"), dict) else None
         # Human review does not establish whether an answer was human-written.
         generated = True if source.startswith(("smoltalk-zh/", "fineweb-v23/")) else None
         provenance = dict(source=source, row=index, generated=generated, human_verified=row.get("human_verified"), provider_score=row.get("score"), source_document=group)
-        self.emit(bucket, key, np.asarray(ids, dtype=np.uint16), dict(messages=messages), provenance,
-                  forced_val or key in self.protected_prompts or group is not None and group in self.protected_groups)
+        self.emit(bucket, key, np.asarray(ids, dtype=np.uint16), dict(messages=messages), provenance, is_val)
 
     def text(self, row, index):
         bucket = subject(row["text"], row["source"], list(self.buckets.values()), self.recipe["filters"])
@@ -429,8 +432,8 @@ def curate(path, resume=False):
 
 def literal_task(text, label, key, variant=0):
     """Derive one task whose answer can be checked against supplied text."""
-    sentences = [s.strip(' #*\t') for s in re.split(r'(?<=[。！？])\s*|\n+', text)
-                 if 25 <= len(s.strip()) <= 180 and chinese_fraction(s) >= .5]
+    sentences = [cleaned for s in re.split(r'(?<=[。！？])\s*|\n+', text)
+                 if 25 <= len(cleaned := s.strip(' #*\t')) <= 180 and chinese_fraction(cleaned) >= .5]
     if len(sentences) < 3:
         return None
     sentences = sentences[:3]

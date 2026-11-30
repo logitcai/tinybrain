@@ -53,10 +53,19 @@ def normalize(ans: str) -> str:
     return ans.replace("\\left", "").replace("\\right", "").replace("{", "").replace("}", "")
 
 
+_THOUSANDS = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+
+
 def as_number(ans: str) -> Fraction | None:
-    s = normalize(ans).replace(",", "").rstrip("%")
+    s = normalize(ans)
+    percent = s.endswith("%")
+    if percent:
+        s = s[:-1].rstrip("\\")
+    if _THOUSANDS.fullmatch(s):
+        s = s.replace(",", "")
     try:
-        return Fraction(s)
+        value = Fraction(s)
+        return value / 100 if percent else value
     except (ValueError, ZeroDivisionError):
         return None
 

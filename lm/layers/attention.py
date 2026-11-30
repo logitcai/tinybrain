@@ -72,7 +72,9 @@ def reference_attention(q, k, v, attn_mask=None, is_causal=False):
     if attn_mask is not None:
         scores = scores.masked_fill(~attn_mask, float("-inf"))
     lse = scores.logsumexp(-1)
-    out = (scores - lse[..., None]).exp() @ v.float()
+    weights = (scores - lse[..., None]).exp()
+    weights = weights.masked_fill(~torch.isfinite(lse)[..., None], 0.0)
+    out = weights @ v.float()
     return out.to(q.dtype), lse
 
 

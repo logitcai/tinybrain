@@ -123,7 +123,7 @@ def main(argv=None):
     step=int(state['step'])
     progress=state.get('training_progress') or {}
     training=state.get('train_config') or {}
-    tokens=progress.get('consumed_rows',step*training.get('batch_size',16)*training.get('grad_accum',1))*progress.get('seq_len',training.get('seq_len',2048))
+    tokens=progress.get('consumed_rows',step*training.get('batch_size',16)*training.get('grad_accum',1)*training.get('world_size',1))*progress.get('seq_len',training.get('seq_len',2048))
     lineage=args.checkpoint.parent/'lineage.json'
     if lineage.exists():tokens+=json.loads(lineage.read_text(encoding='utf-8'))['source_tokens']
     model=LanguageModel(ModelConfig.from_json(state['model_config']))

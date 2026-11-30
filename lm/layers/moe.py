@@ -40,7 +40,7 @@ class MoE(nn.Module):
         shape = x.shape
         z = (self.down(x) if self.down is not None else x).reshape(-1, self.router.in_features)
         N, E, k = z.size(0), self.n_experts, self.top_k
-        scores = torch.sqrt(F.softplus(self.router(z).float()))             # (N, E)
+        scores = torch.sqrt(F.softplus(self.router(z).float()).clamp_min(1e-12))  # (N, E)
         chosen = (scores.detach() + self.balance_bias).topk(k, dim=-1).indices  # (N, k)
         gates = scores.gather(-1, chosen)
         gates = gates / (gates.sum(-1, keepdim=True) + 1e-9)

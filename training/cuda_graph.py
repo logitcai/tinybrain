@@ -59,7 +59,9 @@ class OptimizerGraph:
             self._capture()
             self.graph.replay()
         else:
-            if any(p.grad is None for p in self.params):
+            active = [p for opt in self.optimizers for group in opt.param_groups
+                      for p in group['params'] if p.grad is not None]
+            if len(active) != len(self.params) or any(a is not b for a, b in zip(active, self.params)):
                 raise RuntimeError("图重放要求每步使用相同的参数和梯度")
             torch._foreach_copy_(self.grads, [p.grad for p in self.params])
             self.graph.replay()

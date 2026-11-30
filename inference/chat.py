@@ -41,7 +41,8 @@ def reply(model, fmt: ChatFormat, messages: list[dict], max_new: int = 512, temp
             return text, added
         results = [env.call(c["name"], c["arguments"]) for c in calls] + [f"工具调用格式错误：{b[:200]}" for b in broken]
         added.append({"role": "tool", "content": "\n".join(results)})
-    return added[-1]["content"], added
+    last_assistant = next((m["content"] for m in reversed(added) if m["role"] == "assistant" and m["content"]), "")
+    return last_assistant or added[-1]["content"], added
 
 
 def main(argv=None, input_fn=input, print_fn=print):

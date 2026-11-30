@@ -20,14 +20,16 @@ def _project(X, W, Ends, Y, D: tl.constexpr, H: tl.constexpr, E: tl.constexpr,
     if first < stop:
         row = first + tl.arange(0, 64)
         col = tl.program_id(1) * 64 + tl.arange(0, 64)
+        row64, col64, e64 = row.to(tl.int64), col.to(tl.int64), tl.cast(e, tl.int64)
         acc = tl.full((64, 64), 0, tl.float32)
         for i in range(tl.cdiv(D, 32)):
             k = i * 32 + tl.arange(0, 32)
-            x = tl.load(X + row[:, None] * D + k[None, :], (row[:, None] < stop) & (k[None, :] < D), 0)
-            w = tl.load(W + e * S0 + k[:, None] * S2 + col[None, :] * S1,
+            k64 = k.to(tl.int64)
+            x = tl.load(X + row64[:, None] * D + k64[None, :], (row[:, None] < stop) & (k[None, :] < D), 0)
+            w = tl.load(W + e64 * S0 + k64[:, None] * S2 + col64[None, :] * S1,
                         (k[:, None] < D) & (col[None, :] < H), 0)
             acc = tl.dot(x, w, acc, input_precision="ieee")
-        tl.store(Y + row[:, None] * H + col[None, :], acc, (row[:, None] < stop) & (col[None, :] < H))
+        tl.store(Y + row64[:, None] * H + col64[None, :], acc, (row[:, None] < stop) & (col[None, :] < H))
 
 
 @triton.jit
@@ -37,13 +39,15 @@ def _weight(G, X, Ends, DW, H: tl.constexpr, D: tl.constexpr):
     stop = tl.load(Ends + e)
     h = tl.program_id(0) * 64 + tl.arange(0, 64)
     d = tl.program_id(1) * 64 + tl.arange(0, 64)
+    h64, d64, e64 = h.to(tl.int64), d.to(tl.int64), tl.cast(e, tl.int64)
     acc = tl.full((64, 64), 0, tl.float32)
     for i in range(tl.cdiv(stop - start, 32)):
         row = start + i * 32 + tl.arange(0, 32)
-        g = tl.load(G + row[None, :] * H + h[:, None], (row[None, :] < stop) & (h[:, None] < H), 0)
-        x = tl.load(X + row[:, None] * D + d[None, :], (row[:, None] < stop) & (d[None, :] < D), 0)
+        row64 = row.to(tl.int64)
+        g = tl.load(G + row64[None, :] * H + h64[:, None], (row[None, :] < stop) & (h[:, None] < H), 0)
+        x = tl.load(X + row64[:, None] * D + d64[None, :], (row[:, None] < stop) & (d[None, :] < D), 0)
         acc = tl.dot(g, x, acc, input_precision="ieee")
-    tl.store(DW + (e * H + h[:, None]) * D + d[None, :], acc, (h[:, None] < H) & (d[None, :] < D))
+    tl.store(DW + (e64 * H + h64[:, None]) * D + d64[None, :], acc, (h[:, None] < H) & (d[None, :] < D))
 
 
 def project(x: torch.Tensor, w: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:

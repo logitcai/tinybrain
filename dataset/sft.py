@@ -261,6 +261,7 @@ def token_count(fmt, messages: list[dict]) -> int:
 def held_out(messages: list[dict]) -> bool:
     """按第一个问题的哈希决定这条对话留不留给 RL 和评测（固定的，重跑结果一样）。"""
     first = next((m["content"] for m in messages if m["role"] == "user"), "") or ""
+    first = to_simplified(first).strip()
     return int(hashlib.md5(first.encode("utf-8")).hexdigest(), 16) % HELDOUT_EVERY == 0
 
 
@@ -357,8 +358,11 @@ def build_sft(sft_dir: Path = SFT_DIR, literature_limit: int = 60_000, seed: int
 def dedup(rows: list[dict]) -> list[dict]:
     seen, out = set(), []
     for r in rows:
+        if r.get("source") == "自我认知（自制）":
+            out.append(r)
+            continue
         first = next((m["content"] for m in r["messages"] if m["role"] == "user"), "")
-        key = hashlib.md5((r["source"] + first).encode("utf-8")).hexdigest()
+        key = hashlib.md5(first.strip().encode("utf-8")).hexdigest()
         if key not in seen:
             seen.add(key)
             out.append(r)
@@ -379,9 +383,12 @@ def write_rows(path: Path, rows: list[dict], schema: pa.Schema = SFT_SCHEMA) -> 
 # ---------- 留给 RL 出题的提示
 
 def prompt_part(messages: list[dict]) -> list[dict]:
-    """去掉最后一个 assistant 回答（以及它之后的内容），剩下的就是提示。"""
+    """去掉最后一个 assistant 回答（以及它之后的内容），并确保结果以 user 轮次结尾。"""
     last = max(i for i, m in enumerate(messages) if m["role"] == "assistant")
-    return [{"role": m["role"], "content": m["content"]} for m in messages[:last] if not m.get("tool_calls") and m["role"] != "tool"] or None
+    out = [{"role": m["role"], "content": m["content"]} for m in messages[:last] if not m.get("tool_calls") and m["role"] != "tool"]
+    while out and out[-1]["role"] != "user":
+        out.pop()
+    return out or None
 
 
 PROMPT_MESSAGES = pa.list_(pa.struct([("role", pa.string()), ("content", pa.string())]))

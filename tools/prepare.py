@@ -149,6 +149,10 @@ def prepare(inputs: list[str], out: str, tokenizer: str | None = None, val_every
     if not files:
         raise FileNotFoundError(f"没有找到输入文件：{inputs}")
     out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    for split in ("train", "val"):
+        for stale in out.glob(f"{split}-*.bin"):
+            stale.unlink()
     writers = {"train": ShardWriter(out, "train", dtype, shard_tokens), "val": ShardWriter(out, "val", dtype, shard_tokens)}
     workers = workers or os.cpu_count() or 1
 
@@ -156,7 +160,7 @@ def prepare(inputs: list[str], out: str, tokenizer: str | None = None, val_every
         first = 0
         for path in files:
             for batch in pq.ParquetFile(path).iter_batches(batch_size=batch_docs, columns=["text"]):
-                texts = batch.column("text").to_pylist()
+                texts = [t or "" for t in batch.column("text").to_pylist()]
                 yield first, texts, val_every, dtype
                 first += len(texts)
 
@@ -166,40 +170,42 @@ def prepare(inputs: list[str], out: str, tokenizer: str | None = None, val_every
                 writers[split].write(arr)
 
     n_docs = 0
-    if fast:
-        from inference.tokenizer import Tokenizer
+    try:
+        if fast:
+            from inference.tokenizer import Tokenizer
 
-        check = Tokenizer(tokenizer)
-        for path in files:
-            for batch in pq.ParquetFile(path).iter_batches(batch_size=batch_docs, columns=["text"]):
-                column = batch.column("text")
-                lens, flat = fast(column)
-                if n_docs == 0:  # 开始时和 SentencePiece 对一遍，万一不一致就停下，不写出和推理时对不上的数据
-                    k = min(256, lens.size)
-                    expected = check.encode(column.slice(0, k).to_pylist(), num_threads=4)
-                    got = np.split(flat[:int(lens[:k].sum())], np.cumsum(lens[:k])[:-1]) if k else []
-                    if any(list(g) != e for g, e in zip(got, expected)):
-                        raise RuntimeError("gigatoken 和 SentencePiece 的结果不一致，换 --engine sentencepiece，并到 GitHub 报告")
-                write(_split_with_eos(lens, flat, n_docs, val_every, eos, dtype))
-                n_docs += lens.size
-    elif workers == 1:
-        _start_worker(tokenizer)
-        for job in jobs():
-            write(_encode_batch(job))
-            n_docs += len(job[1])
-    else:
-        # 同时在路上的批数有上限：读得比编得快时不会把整个文件读进内存
-        with ProcessPoolExecutor(workers, initializer=_start_worker, initargs=(tokenizer,)) as pool:
-            pending = collections.deque()
+            check = Tokenizer(tokenizer)
+            for path in files:
+                for batch in pq.ParquetFile(path).iter_batches(batch_size=batch_docs, columns=["text"]):
+                    column = batch.column("text")
+                    lens, flat = fast(column)
+                    if n_docs == 0:  # 开始时和 SentencePiece 对一遍，万一不一致就停下，不写出和推理时对不上的数据
+                        k = min(256, lens.size)
+                        expected = check.encode([t or "" for t in column.slice(0, k).to_pylist()], num_threads=4)
+                        got = np.split(flat[:int(lens[:k].sum())], np.cumsum(lens[:k])[:-1]) if k else []
+                        if any(list(g) != e for g, e in zip(got, expected)):
+                            raise RuntimeError("gigatoken 和 SentencePiece 的结果不一致，换 --engine sentencepiece，并到 GitHub 报告")
+                    write(_split_with_eos(lens, flat, n_docs, val_every, eos, dtype))
+                    n_docs += lens.size
+        elif workers == 1:
+            _start_worker(tokenizer)
             for job in jobs():
-                pending.append(pool.submit(_encode_batch, job))
+                write(_encode_batch(job))
                 n_docs += len(job[1])
-                if len(pending) >= 2 * workers:
+        else:
+            # 同时在路上的批数有上限：读得比编得快时不会把整个文件读进内存
+            with ProcessPoolExecutor(workers, initializer=_start_worker, initargs=(tokenizer,)) as pool:
+                pending = collections.deque()
+                for job in jobs():
+                    pending.append(pool.submit(_encode_batch, job))
+                    n_docs += len(job[1])
+                    if len(pending) >= 2 * workers:
+                        write(pending.popleft().result())
+                while pending:
                     write(pending.popleft().result())
-            while pending:
-                write(pending.popleft().result())
-    for w in writers.values():
-        w.close()
+    finally:
+        for w in writers.values():
+            w.close()
     extra = {}
     if kind == "sentencepiece":
         shutil.copyfile(tokenizer, out / "tokenizer.model")
@@ -258,19 +264,22 @@ def prepare_chat(inputs: list[str], out: str, seq_len: int, tokenizer: str | Non
             stats[split][k] += st[k]
         pending[split] = []
 
-    for path_ in files:
-        for batch in pq.ParquetFile(path_).iter_batches(batch_size=1000, columns=["messages"]):
-            for messages in batch.column("messages").to_pylist():
-                split = "val" if val_every and n % val_every == val_every - 1 else "train"
-                pending[split].append(fmt.encode(messages, train_on))
-                n += 1
-                if len(pending[split]) >= chunk:
-                    flush(split)
-    for split in pending:
-        if pending[split]:
-            flush(split)
-        for h in handles[split]:
-            h.close()
+    try:
+        for path_ in files:
+            for batch in pq.ParquetFile(path_).iter_batches(batch_size=1000, columns=["messages"]):
+                for messages in batch.column("messages").to_pylist():
+                    split = "val" if val_every and n % val_every == val_every - 1 else "train"
+                    pending[split].append(fmt.encode(messages, train_on))
+                    n += 1
+                    if len(pending[split]) >= chunk:
+                        flush(split)
+        for split in pending:
+            if pending[split]:
+                flush(split)
+    finally:
+        for split in handles:
+            for h in handles[split]:
+                h.close()
     shutil.copyfile(path, out / "tokenizer.model")
     write_meta(out, tok.vocab_size, dtype, tok.eos_id, "sentencepiece", format="packed", row_len=seq_len + 1, train_on=train_on,
                tokenizer_file="tokenizer.model", stats=stats)

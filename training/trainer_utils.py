@@ -313,8 +313,12 @@ def restore_rng(state: dict | None) -> None:
     torch.set_rng_state(state['torch'])
     random.setstate(state['python'])
     np.random.set_state(state['numpy'])
-    if 'cuda' in state:
-        torch.cuda.set_rng_state_all(state['cuda'])
+    if 'cuda' in state and torch.cuda.is_available():
+        cuda_states = state['cuda']
+        if len(cuda_states) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(cuda_states)
+        elif cuda_states:
+            torch.cuda.set_rng_state(cuda_states[0])
 
 
 # ---------- 运行目录：一次完整训练的各个阶段都放在同一个目录下（默认 out/small），每个阶段写到 <运行目录>/<阶段>/ckpt.pt，
@@ -339,15 +343,44 @@ def find_stage(run, stages: tuple) -> Path:
 
 # ---------- 存档：模型参数、优化器状态、走到第几步、模型配置。先写临时文件再改名，中途断电不会留下半个存档。
 
+def _portable_optimizer_state(opt) -> dict:
+    """将优化器状态整理为跨设备可恢复的字典：标量化 lr、关闭 CUDA Graph capturable 标记。"""
+    state = opt if isinstance(opt, dict) else opt.state_dict()
+    groups = []
+    for group in state.get("param_groups", []):
+        copied = dict(group)
+        if torch.is_tensor(copied.get("lr")):
+            copied["lr"] = float(copied["lr"].item())
+        if "capturable" in copied:
+            copied["capturable"] = False
+        groups.append(copied)
+    return {**state, "param_groups": groups}
+
+
+def sanitize_optimizer_groups(opt: torch.optim.Optimizer, device: torch.device) -> None:
+    """加载存档后校正 param_groups 中的设备相关字段，避免 CUDA Graph / fused 存档在 CPU/MPS/ZeRO 上报错。"""
+    for group in opt.param_groups:
+        if torch.is_tensor(group.get("lr")):
+            group["lr"] = float(group["lr"].item())
+        if "capturable" in group:
+            group["capturable"] = False
+        if "fused" in group and isinstance(opt, (torch.optim.Adam, torch.optim.AdamW)):
+            group["fused"] = device.type == "cuda"
+
+
 def save_checkpoint(path: Path, model: LanguageModel, optimizers: list, step: int, **extra) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # optimizers 里可以是优化器，也可以是已经取好的状态（多卡时由 Zero.gather_optimizer_states 合成的）
-    states = [opt if isinstance(opt, dict) else opt.state_dict() for opt in optimizers]
+    states = [_portable_optimizer_state(opt) for opt in optimizers]
     state = dict(model=model.state_dict(), optimizers=states, step=step, model_config=model.cfg.to_json(), **extra)
     tmp = path.with_suffix(".tmp")
-    torch.save(state, tmp)
-    os.replace(tmp, path)
+    try:
+        torch.save(state, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_checkpoint(path: Path, device: torch.device, mmap: bool = False) -> dict:
@@ -390,4 +423,5 @@ def resume(path: Path, model: LanguageModel, optimizers: list, device: torch.dev
     model.load_state_dict(state["model"])
     for opt, opt_state in zip(optimizers, state["optimizers"]):
         opt.load_state_dict(shard(opt, opt_state) if shard else opt_state)
+        sanitize_optimizer_groups(opt, device)
     return state["step"]

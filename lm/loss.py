@@ -28,7 +28,7 @@ def _margin(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     logits = logits.float()
     t = targets.unsqueeze(-1)
     diff = logits - logits.gather(-1, t)
-    others = diff.scatter(-1, t, float("-inf")).clamp(min=-1e4)
+    others = diff.clamp(min=-1e4).scatter(-1, t, float("-inf"))
     return -torch.logsumexp(others, dim=-1)
 
 
@@ -41,9 +41,9 @@ def stable_cross_entropy(logits: torch.Tensor, targets: torch.Tensor, ignore_ind
     """和 F.cross_entropy(logits, targets, ignore_index=ignore_index) 一样，只是正确答案把握极大时梯度不会算错。"""
     logits, targets = logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
     valid = targets != ignore_index
-    loss = -token_log_probs(logits, targets.clamp(min=0)) * valid
+    loss = -token_log_probs(logits, targets.masked_fill(~valid, 0)) * valid
     total = loss.sum()
-    return total / valid.sum() if reduction == "mean" else total
+    return total / valid.sum().clamp(min=1) if reduction == "mean" else total
 
 
 def margin_saturation(logits: torch.Tensor, targets: torch.Tensor, ignore_index: int = -1, cliff: float = FP32_CLIFF) -> float:
@@ -75,4 +75,4 @@ def linear_cross_entropy(hidden, weight, targets, chunk: int = 4096, chunk_mem_c
     for start in range(0, targets.numel(), chunk):
         logits = F.linear(hidden[start:start + chunk], weight)
         total = total + stable_cross_entropy(logits, targets[start:start + chunk], reduction="sum")
-    return total / (targets != -1).sum()
+    return total / (targets != -1).sum().clamp(min=1)

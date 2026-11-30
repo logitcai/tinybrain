@@ -51,7 +51,7 @@ class EngramMemory(nn.Module):
         m = self.history_len
         if history is None:
             history = idx.new_full((B, m), self.pad_id)
-        ctx = torch.cat([history[:, -m:], idx], dim=1)  # (B, m+T)
+        ctx = torch.cat([history[:, -m:], idx], dim=1) if m > 0 else idx  # (B, m+T)
         doc = (ctx == self.doc_eos).cumsum(1) if self.doc_eos >= 0 else None  # 每个位置属于第几篇文档
         out = []
         for o, n in enumerate(self.orders):

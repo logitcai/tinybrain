@@ -7,8 +7,10 @@
 打分时关掉思考（chat_template_kwargs.enable_thinking = false），要求只回一个 JSON：{"分数": 1-10, "理由": "……"}。
 奖励 = (分数 − 5.5) / 4.5，在 −1 到 1 之间。诗词题再和程序算的格律分加权（见 rewards.poetry）。
 """
+import http.client
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,14 +46,34 @@ def build_messages(question: str, answer: str, domain: str = "通用", reference
 
 def parse_score(content: str) -> int | None:
     """从评审的输出里取出 1–10 的分数；取不出来返回 None。"""
-    for blob in reversed(_SCORE.findall(content or "")):
+    text = (content or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            score = parsed.get("分数")
+            if type(score) is int and 1 <= score <= 10:
+                return score
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    last_score, i, n = None, 0, len(text)
+    while i < n:
+        pos = text.find("{", i)
+        if pos < 0:
+            break
         try:
-            score = json.loads(blob).get("分数")
-        except (ValueError, AttributeError):
+            obj, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            i = pos + 1
             continue
-        if type(score) is int and 1 <= score <= 10:
-            return score
-    return None
+        i = end
+        if isinstance(obj, dict):
+            score = obj.get("分数")
+            if type(score) is int and 1 <= score <= 10:
+                last_score = score
+    return last_score
 
 
 def to_reward(score: int | None) -> float:
@@ -70,6 +92,7 @@ class Judge:
         self.retry_attempts=retry_attempts
         self.retries=0
         self.last_errors=[]
+        self._lock=threading.Lock()
 
     def _post(self, messages: list[dict]) -> str:
         schema = dict(type='object', properties={'分数': dict(type='integer', minimum=1, maximum=10),
@@ -91,11 +114,16 @@ class Judge:
                     return parse_score(self.post(messages))
                 except Exception as error:
                     transient=(isinstance(error,urllib.error.HTTPError) and error.code in (429,500,502,503,504)
-                               or not isinstance(error,urllib.error.HTTPError) and isinstance(error,(urllib.error.URLError,TimeoutError,ConnectionError)))
+                               or not isinstance(error,urllib.error.HTTPError)
+                               and isinstance(error,(urllib.error.URLError,TimeoutError,ConnectionError,
+                                                     http.client.IncompleteRead,json.JSONDecodeError)))
                     if transient and attempt+1<self.retry_attempts:
-                        self.retries+=1;time.sleep(.25*2**attempt);continue
-                    self.last_errors.append(dict(type=type(error).__name__,status=getattr(error,'code',None)))
-                    self.last_errors=self.last_errors[-16:]
+                        with self._lock:
+                            self.retries+=1
+                        time.sleep(.25*2**attempt);continue
+                    with self._lock:
+                        self.last_errors.append(dict(type=type(error).__name__,status=getattr(error,'code',None)))
+                        self.last_errors=self.last_errors[-16:]
                     return None
         with ThreadPoolExecutor(self.workers) as pool:
             scores = list(pool.map(one, items))

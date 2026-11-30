@@ -154,11 +154,14 @@ class Zero:
         if not max_norm:
             return None
         grads = [p.grad for p in self.params if p.grad is not None]
-        square = torch.zeros((), dtype=torch.float32, device=self.device)
+        square = torch.zeros((), dtype=torch.float64, device=self.device)
         if grads:
-            square = torch.stack([g.float().pow(2).sum() for g in grads]).sum()
+            norms = torch.stack([torch.linalg.vector_norm(g.float()).double() for g in grads])
+            square = norms.pow(2).sum()
         dist.all_reduce(square)
-        norm = square.sqrt()
+        norm = square.sqrt().float()
+        if not torch.isfinite(norm):
+            raise RuntimeError(f"The total norm of order 2.0 for gradients from `parameters` is non-finite ({norm.item()}), so it cannot be clipped.")
         scale = (max_norm / (norm + 1e-6)).clamp(max=1.0)
         if grads:
             torch._foreach_mul_(grads, scale)

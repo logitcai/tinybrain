@@ -93,6 +93,8 @@ def fetch(url: str, dest: Path, size: int = 0, max_bytes: int | None = None) -> 
 
 def first_rows(path: Path, n: int) -> list[dict]:
     """parquet 或每行一个 JSON 的文件的前 n 行。"""
+    if n <= 0:
+        return []
     if path.name.endswith(".parquet"):
         import pyarrow.parquet as pq
 
@@ -137,13 +139,16 @@ def download_sft(name: str, spec: dict, out_dir: Path = INPUTS / "sft") -> int:
         return sum(1 for _ in open(out, encoding="utf-8"))
     how, rows = spec["download"], []
     for url, path, size in resolve(how):
+        remaining = how["rows"] - len(rows)
+        if remaining <= 0:
+            break
         raw = out_dir / "_raw" / name / Path(path).name
         if path.endswith(".parquet"):
             fetch(url, raw, size)
         else:
             if not raw.exists():
-                _stream_jsonl(url, raw, how["rows"] - len(rows))
-        rows += first_rows(raw, how["rows"] - len(rows))
+                _stream_jsonl(url, raw, remaining)
+        rows += first_rows(raw, remaining)
     convs = [c for c in map(to_messages, rows) if c and any(m["role"] == "assistant" for m in c)]
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out.with_suffix(".part"), "w", encoding="utf-8") as f:
@@ -169,8 +174,9 @@ def download(group: str, name: str, list_only: bool = False) -> str:
     if list_only:
         return f"{name}：{len(files)} 个文件，{sum(s for *_, s in files) / 1e9:.2f} GB" + ("（只要开头）" if how.get("bytes") else "")
     dest = destination(group, name, spec)
+    keep_dir = group == "rl" or bool(how.get("prefixes") or how.get("pattern"))
     for url, path, size in files:
-        file_name = how.get("save_as") or (path.replace("/", "__") if group == "rl" else Path(path).name)
+        file_name = how.get("save_as") or (path.replace("/", "__") if keep_dir else Path(path).name)
         fetch(url, dest / file_name, size, how.get("bytes"))
     return f"{name}：{len(files)} 个文件 → {dest}"
 

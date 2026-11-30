@@ -83,8 +83,10 @@ class ChatFormat:
                     call = json.loads(raw)
                     if not isinstance(call, dict) or not isinstance(call.get("name"), str):
                         raise ValueError
-                    if not isinstance(call.get('arguments') or {},dict):raise ValueError
-                    calls.append({"name": call["name"], "arguments": call.get("arguments") or {}})
+                    args = call.get("arguments")
+                    if args is not None and not isinstance(args, dict):
+                        raise ValueError
+                    calls.append({"name": call["name"], "arguments": {} if args is None else args})
                 except ValueError:
                     broken.append(raw)
                 i = j + 1

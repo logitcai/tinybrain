@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from inference.template import ChatFormat
 from inference.generate import DEFAULT_TEMPERATURE, DEFAULT_TOP_K, sampling_generator
 from inference.tokenizer import DEFAULT_MODEL, Tokenizer
-from training.trainer_utils import load_model, pick_device
+from training.trainer_utils import autocast, load_model, pick_device, setup_device
 
 from .benchmarks import run_benchmarks
 from training.rewards.judge import Judge
@@ -37,24 +37,36 @@ PROMPTS = ["你好，请介绍一下你自己。", "用三句话介绍长江。"
 def heldout_loss(model, tok: Tokenizer, path: Path = HELDOUT, max_len: int | None = None, per_category: int = 50) -> dict:
     """每个类别最多取 per_category 篇，截到模型能处理的长度，算平均每个词的损失。"""
     device = next(model.parameters()).device
-    max_len = max_len or model.cfg.max_seq_len
-    docs = [json.loads(l) for l in open(path, encoding="utf-8")]
+    max_len = min(max_len or model.cfg.max_seq_len, model.cfg.max_seq_len)
+    with open(path, encoding="utf-8") as f:
+        docs = [json.loads(l) for l in f]
     seen, sums = {}, {}
+    was_training = model.training
+    prev_backends = [b.attn.backend for b in getattr(model, "blocks", ())]
+    for b in getattr(model, "blocks", ()):
+        b.attn.backend = "sdpa"
     model.eval()
-    for d in docs:
-        cat = d["category"]
-        if seen.get(cat, 0) >= per_category:
-            continue
-        ids = tok.encode(d["text"])[: max_len + 1]
-        if len(ids) < 16:
-            continue
-        x = torch.tensor([ids[:-1]], device=device)
-        y = torch.tensor([ids[1:]], device=device)
-        loss = F.cross_entropy(model(x).logits.view(-1, model.cfg.vocab_size), y.view(-1), reduction="sum").item()
-        s = sums.setdefault(cat, [0.0, 0])
-        s[0] += loss
-        s[1] += len(ids) - 1
-        seen[cat] = seen.get(cat, 0) + 1
+    try:
+        for d in docs:
+            cat = d["category"]
+            if seen.get(cat, 0) >= per_category:
+                continue
+            ids = tok.encode(d["text"])[: max_len + 1]
+            if len(ids) < 16:
+                continue
+            x = torch.tensor([ids[:-1]], device=device)
+            y = torch.tensor([ids[1:]], device=device)
+            with autocast(device):
+                logits = model(x).logits.float()
+            loss = F.cross_entropy(logits.view(-1, model.cfg.vocab_size), y.view(-1), reduction="sum").item()
+            s = sums.setdefault(cat, [0.0, 0])
+            s[0] += loss
+            s[1] += len(ids) - 1
+            seen[cat] = seen.get(cat, 0) + 1
+    finally:
+        for b, backend in zip(getattr(model, "blocks", ()), prev_backends):
+            b.attn.backend = backend
+        model.train(was_training)
     return {cat: round(total / n, 4) for cat, (total, n) in sorted(sums.items(), key=lambda kv: -kv[1][1])}
 
 
@@ -62,16 +74,27 @@ def heldout_loss(model, tok: Tokenizer, path: Path = HELDOUT, max_len: int | Non
 def task_scores(model, fmt: ChatFormat, tasks: list[dict], max_new: int = 256, judge=None,
                 temperature: float = DEFAULT_TEMPERATURE, top_k: int | None = DEFAULT_TOP_K, seed: int = 0) -> dict:
     """每道题采样作答一次，按 reward 类型汇总平均分。没有评审模型时跳过 judge、poetry 题。"""
-    usable = [t for t in tasks if judge is not None or t["reward"] not in ("judge", "poetry")]
-    groups = []
+    candidates = [t for t in tasks if judge is not None or t["reward"] not in ("judge", "poetry")]
+    usable, groups = [], []
     generator = sampling_generator(next(model.parameters()).device, seed)
-    for t in usable:
-        if t["reward"] == "agent":
-            env = ToolEnv(t)
-            msgs = [{"role": "system", "content": env.describe()}] + [m for m in t["messages"] if m["role"] != "system"]
-            groups.append([run_agent(model, fmt, msgs, ToolEnv(t), max_new, temperature=temperature, top_k=top_k, generator=generator)])
-        else:
-            groups.append(sample_group(model, fmt, t["messages"], 1, max_new, temperature=temperature, top_k=top_k, generator=generator))
+    was_training = model.training
+    model.eval()
+    try:
+        for t in candidates:
+            if t["reward"] == "agent":
+                env = ToolEnv(t)
+                msgs = [{"role": "system", "content": env.describe()}] + [m for m in t["messages"] if m["role"] != "system"]
+                if len(fmt.prompt(msgs)) >= model.cfg.max_seq_len:
+                    continue
+                usable.append(t)
+                groups.append([run_agent(model, fmt, msgs, ToolEnv(t), max_new, temperature=temperature, top_k=top_k, generator=generator)])
+            else:
+                if len(fmt.prompt(t["messages"])) >= model.cfg.max_seq_len:
+                    continue
+                usable.append(t)
+                groups.append(sample_group(model, fmt, t["messages"], 1, max_new, temperature=temperature, top_k=top_k, generator=generator))
+    finally:
+        model.train(was_training)
     rewards = score(usable, groups, judge) if usable else []
     out = {}
     for t, r in zip(usable, rewards):
@@ -83,8 +106,13 @@ def task_scores(model, fmt: ChatFormat, tasks: list[dict], max_new: int = 256, j
 def answers(model, fmt: ChatFormat, prompts: list[str] = PROMPTS, max_new: int = 200,
             temperature: float = DEFAULT_TEMPERATURE, top_k: int | None = DEFAULT_TOP_K, seed: int = 0) -> list[dict]:
     generator = sampling_generator(next(model.parameters()).device, seed)
-    return [dict(prompt=p, answer=sample_group(model, fmt, [{"role": "user", "content": p}], 1, max_new,
-        temperature=temperature, top_k=top_k, generator=generator)[0].text) for p in prompts]
+    was_training = model.training
+    model.eval()
+    try:
+        return [dict(prompt=p, answer=sample_group(model, fmt, [{"role": "user", "content": p}], 1, max_new,
+            temperature=temperature, top_k=top_k, generator=generator)[0].text) for p in prompts]
+    finally:
+        model.train(was_training)
 
 
 def run(ckpt: str, tasks: str | None = None, n_tasks: int = 100, judge_url: str = "", judge_model: str = "", max_new: int = 256,
@@ -92,8 +120,10 @@ def run(ckpt: str, tasks: str | None = None, n_tasks: int = 100, judge_url: str 
         bench_dir: Path | None = None, judge_workers: int = 16, judge_timeout: float = 120.0,
         temperature: float = DEFAULT_TEMPERATURE, top_k: int | None = DEFAULT_TOP_K, seed: int = 0) -> dict:
     dev = pick_device(device)
+    setup_device(dev)
     model = load_model(Path(ckpt), dev).eval()
-    tok = Tokenizer(DEFAULT_MODEL)
+    from inference.artifact import tokenizer_path
+    tok = Tokenizer(tokenizer_path(ckpt, DEFAULT_MODEL))
     fmt = ChatFormat(tok)
     if judge is None and judge_url:
         judge = Judge(judge_url, judge_model or "Qwen/Qwen3.8-27B-FP8", timeout=judge_timeout, workers=judge_workers)

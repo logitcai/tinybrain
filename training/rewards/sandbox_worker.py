@@ -100,14 +100,44 @@ def restrict(memory_mb, cpu_seconds):
 
 def main():
     payload = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+    boot_fd = int(sys.argv[2]) if len(sys.argv) > 2 else -1
+    done_fd = int(sys.argv[3]) if len(sys.argv) > 3 else -1
+    memory_mb = int(payload['memory_mb'])
+    cpu_seconds = max(1, math.ceil(payload['timeout']))
+    profile_only = bool(payload.get('profile_only'))
+    code = payload['code']
+    tests = payload.get('tests') or ''
+    sentinel = payload.get('sentinel') or ''
+    del payload
     try:
-        profile = restrict(int(payload['memory_mb']), max(1, math.ceil(payload['timeout'])))
+        profile = restrict(memory_mb, cpu_seconds)
     except Exception as error:
-        print('SANDBOX_BOOTSTRAP_ERROR '+repr(error),file=sys.stderr)
+        message = repr(error)
+        if boot_fd >= 0:
+            try:
+                os.write(boot_fd, message.encode('utf-8', errors='replace')[:4000])
+            finally:
+                os.close(boot_fd)
+        else:
+            print('SANDBOX_BOOTSTRAP_ERROR ' + message, file=sys.stderr)
         raise SystemExit(125)
-    if payload.get('profile_only'): print(json.dumps(profile)); return
-    source = compile(payload['code'], '<candidate>', 'exec')
-    exec(source, {'__name__': '__main__', '__builtins__': __builtins__})
+    if boot_fd >= 0:
+        os.close(boot_fd)
+    if profile_only:
+        print(json.dumps(profile))
+        return
+    source = compile(code, '<candidate>', 'exec')
+    harness = compile(tests, '<tests>', 'exec') if tests else None
+    del code, tests
+    namespace = {'__name__': '__main__', '__builtins__': __builtins__}
+    exec(source, namespace)
+    if harness is not None:
+        exec(harness, namespace)
+        if done_fd >= 0 and sentinel:
+            try:
+                os.write(done_fd, sentinel.encode('utf-8'))
+            finally:
+                os.close(done_fd)
 
 
 if __name__ == '__main__': main()

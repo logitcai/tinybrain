@@ -194,8 +194,8 @@ def main(argv=None):
     parser.add_argument('--controls',type=Path,help='Evaluate the same frozen controls on another machine')
     parser.add_argument('--prepare-controls',type=Path,help='Prepare frozen controls without contacting a judge')
     parser.add_argument('--require-pass', action='store_true', help='Exit unsuccessfully unless calibration passes')
-    parser.add_argument('--sft', type=Path, default=ROOT / 'data' / 'posttrain' / 'sft_small.parquet')
-    parser.add_argument('--literature', type=Path, default=ROOT / 'data' / 'posttrain' / 'sft_expert_literature.parquet')
+    parser.add_argument('--sft', type=Path, default=ROOT / 'data' / 'sft_small.parquet')
+    parser.add_argument('--literature', type=Path, default=ROOT / 'data' / 'sft_expert_literature.parquet')
     parser.add_argument("--out", default=str(ROOT / "out" / "judge_check.json"))
     args = parser.parse_args(argv)
     if args.prepare_controls:

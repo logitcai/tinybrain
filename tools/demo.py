@@ -101,8 +101,9 @@ def argv(**opts) -> list[str]:
         if value is True:
             out.append(flag)
         elif isinstance(value, list):
-            out += [flag, *map(str, value)]
-        elif value not in (None, False, ""):
+            if value:
+                out += [flag, *map(str, value)]
+        elif value is not None and value is not False and value != "":
             out += [flag, str(value)]
     return out
 
@@ -195,7 +196,7 @@ def run(out: Path, tokens: float = 80e6, judge_url: str = "", judge_model: str =
                                                **{**rl_common, "judge_url": ""}))
     if want("mopd_rlaif") and judge_url and not done("mopd_rlaif"):
         stage("mopd_rlaif")
-        tasks = out / "tasks_rlaif.parquet"
+        tasks = out / "tasks_mopd_rlaif.parquet"
         if not tasks.exists():
             subset(DATA / "rl_large.parquet", tasks, lambda r: r["reward"] in ("judge", "poetry"))
         log["mopd_rlaif"] = train_rl.main(argv(init=out / ("mopd_agent" if done("mopd_agent") else "mopd") / "ckpt.pt", tasks=tasks, out=out / "mopd_rlaif",

@@ -76,8 +76,22 @@ class Service:
 
     @staticmethod
     def _sampling(body: dict) -> dict:
+        raw_temp = body.get("temperature", DEFAULT_TEMPERATURE)
+        temperature = DEFAULT_TEMPERATURE if raw_temp is None else float(raw_temp)
+        if temperature < 0:
+            raise ValueError("temperature 不能为负数")
         top_k = body.get("top_k", DEFAULT_TOP_K)
-        return dict(temperature=float(body.get("temperature", DEFAULT_TEMPERATURE)), top_k=int(top_k) if top_k else None)
+        if top_k is not None:
+            top_k = int(top_k)
+            if top_k < 0:
+                raise ValueError("top_k 不能为负数")
+            top_k = top_k or None
+        top_p = body.get("top_p")
+        if top_p is not None:
+            top_p = float(top_p)
+            if not 0.0 < top_p <= 1.0:
+                raise ValueError("top_p 必须在 (0, 1] 之间")
+        return dict(temperature=temperature, top_k=top_k, top_p=top_p)
 
     def _whole(self, prompt: list[int], max_new: int, body: dict, stop: int) -> list[int]:
         with self.lock:
@@ -112,7 +126,7 @@ class Service:
         prompt, max_new = self._chat_prompt(body)
         generated = self._whole(prompt, max_new, body, self.fmt.end)
         finished = self.fmt.end in generated
-        text, calls, _ = self.fmt.parse_turn(generated)
+        text, calls, _ = self.fmt.parse_turn(generated, allow_plain_calls=bool(body.get("tools")))
         message = {"role": "assistant", "content": text}
         if calls:
             message["tool_calls"] = [{"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
@@ -220,7 +234,14 @@ def make_server(service: Service, host: str = "127.0.0.1", port: int = 8001) -> 
                 return self._send(404, {"error": {"message": "没有这个接口"}})
             whole, streamed = routes[path]
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ValueError("Content-Length 不能为负数")
+                if length > 10 * 1024 * 1024:
+                    return self._send(413, {"error": {"message": "请求体超过 10 MiB 上限"}})
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("请求体必须是 JSON 对象")
                 if body.get("stream"):
                     return self._events(streamed(body))
                 self._send(200, whole(body))

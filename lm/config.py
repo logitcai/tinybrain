@@ -147,6 +147,8 @@ class ModelConfig:
         """调整记忆表的行数，让记忆表占「主干 + 记忆表」的比例等于 share（词向量和输出层不算在内）。"""
         if not self.engram_orders:
             return self
+        if not 0 < share < 1:
+            raise ValueError(f"share 必须在 (0, 1) 内，收到 {share}")
         table = share / (1 - share) * self.trunk_params()
         rows = round(table / (len(self.engram_orders) * self.engram_heads * self.engram_head_dim))
         return dataclasses.replace(self, engram_rows=rows)
@@ -155,6 +157,8 @@ class ModelConfig:
         """MoE 模型：调整记忆表的行数，让记忆表占「每个词用不到的参数」（没选中的专家 + 记忆表）的比例等于 share。"""
         if not self.engram_orders:
             return self
+        if not 0 < share < 1:
+            raise ValueError(f"share 必须在 (0, 1) 内，收到 {share}")
         table = share / (1 - share) * self.inactive_expert_params()
         rows = round(table / (len(self.engram_orders) * self.engram_heads * self.engram_head_dim))
         return dataclasses.replace(self, engram_rows=rows, engram_sparse_share=share)

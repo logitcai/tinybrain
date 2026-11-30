@@ -39,8 +39,8 @@ from lm import PRESETS, LanguageModel, ModelConfig, preset
 from .dataset import open_mixed
 from .distributed import Zero, init_distributed
 from .trainer_utils import (add_optimizer_args, autocast, clip_gradients, compile_model, count, decay_scale, format_eta, load_checkpoint, lr_scale,
-                            optimizers_from_args, resume, rows_per_step_of, saturated_share, save_checkpoint, set_lr_scale, setup_device,
-                            step_optimizers, wsd_scale)
+                            optimizers_from_args, resume, rows_per_step_of, sanitize_optimizer_groups, saturated_share, save_checkpoint, set_lr_scale,
+                            setup_device, step_optimizers, wsd_scale)
 
 MODEL_ARGS = ("dim", "n_layers", "n_heads", "n_kv_heads", "max_seq_len", "window", "moe_experts")  # 命令行上能直接改的模型设置
 DEFAULTS = dict(data="data/pretrain_nano.parquet", seq_len=2048, batch_size=8, grad_accum=1, seed=0, final_lr_frac=0.1)
@@ -220,18 +220,23 @@ def run_training(args, zero: Zero, device: torch.device) -> dict:
     windows = train_data.windows(args.seq_len)
     rows_per_step = args.batch_size * args.grad_accum * zero.world
     optimizers = optimizers_from_args(model, args)
-    if args.init_optimizer_state and not args.resume:
+    if args.init_optimizer_state and not (args.resume and (out / "ckpt.pt").exists()):
         initial=load_checkpoint(Path(args.init),torch.device('cpu'),mmap=True)
         if len(initial['optimizers'])!=len(optimizers):
             raise ValueError('Initialization optimizer count differs')
         for optimizer,saved in zip(optimizers,initial['optimizers']):
+            configured = [{k: v for k, v in group.items() if k != 'params'} for group in optimizer.param_groups]
             optimizer.load_state_dict(zero.shard(optimizer,saved))
+            for group, want in zip(optimizer.param_groups, configured):
+                group.update(want)
+            sanitize_optimizer_groups(optimizer, device)
         say(f"Restored optimizer moments from step {initial['step']}; new data and schedule start at zero.")
         del initial
     if parent is not None:  # 退火分支：优化器状态接着主线，学习率从主线这一步的值降到底
         steps = branch_start + args.cooldown_steps
         for opt, opt_state in zip(optimizers, parent["optimizers"]):
             opt.load_state_dict(zero.shard(opt, opt_state))
+            sanitize_optimizer_groups(opt, device)
         schedule = lambda step: decay_scale(step, branch_start, args.cooldown_steps, branch_high, args.final_lr_frac, args.decay_shape)  # noqa: E731
         del parent
     else:

@@ -50,17 +50,17 @@ def main(argv=None):
         if device.type != "cuda" or not 0 < args.gpu_memory_fraction <= 1:
             parser.error("--gpu-memory-fraction 要求 CUDA，且必须在 0 与 1 之间")
         torch.cuda.set_per_process_memory_fraction(args.gpu_memory_fraction, device.index)
-    changes = {"max_seq_len": max(args.seq, 1024), **parse_overrides(args.set)}
+    changes = {"max_seq_len": max(args.seq + (256 if args.generate else 0), 1024), **parse_overrides(args.set)}
     cfg = preset(args.preset, args.vocab, **changes)
     model = LanguageModel(cfg).to(device)
-    model.gradient_checkpointing = device.type == "cuda" and not args.no_checkpoint and not args.generate
+    if args.generate:
+        return bench_generate(model, args.vocab, args.batch, args.seq, device, args.no_compile)
+    model.gradient_checkpointing = device.type == "cuda" and not args.no_checkpoint
     model.checkpoint_policy = args.checkpoint_policy
     optimizers = build_optimizers(model, args.optimizer, muon_momentum_dtype=torch.bfloat16 if args.muon_momentum == "bfloat16" else None,
                                   offload_adam=args.offload_adam)
     step_fn = compile_model(model, device, enabled=not args.no_compile, seq_len=args.seq, autotune=args.autotune,
                             attention_backend=args.attention_backend)
-    if args.generate:
-        return bench_generate(model, args.vocab, args.batch, args.seq, device, args.no_compile)
     graph_step = None
     if args.cuda_graph:
         if device.type != "cuda" or cfg.moe_experts:
@@ -114,10 +114,13 @@ def bench_generate(model, vocab: int, batch: int, prompt_len: int, device, no_co
         if device.type == "cuda":
             torch.cuda.synchronize()
         start = time.perf_counter()
-        fn()
+        out = fn()
         if device.type == "cuda":
             torch.cuda.synchronize()
-        results[name] = batch * new_tokens / (time.perf_counter() - start)
+        produced = out.size(1) - prompt_len
+        if produced <= 0:
+            raise RuntimeError(f"生成了 0 个词（prompt_len={prompt_len}, max_seq_len={model.cfg.max_seq_len}）")
+        results[name] = batch * produced / (time.perf_counter() - start)
     print(f"设备 {device}，每批 {batch} 行：普通路径每秒 {results['普通']:,.0f} 词，快速路径每秒 {results['快速']:,.0f} 词"
           + ("（已编译）" if fast.compiled else "（没编译）"))
     return results["快速"]

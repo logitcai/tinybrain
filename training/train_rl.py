@@ -109,6 +109,8 @@ def score(tasks: list[dict], groups: list[list[Episode]], judge=None, meter_weig
 
 def advantages(rewards: list[float], normalize: bool = False) -> list[float]:
     """Dr. GRPO：组内减平均，不除以标准差。"""
+    if not rewards or max(rewards) - min(rewards) <= 1e-12:
+        return [0.0] * len(rewards)
     mean = sum(rewards) / len(rewards)
     scale = (sum((r - mean)**2 for r in rewards) / len(rewards))**.5 if normalize else 1.
     return [(r - mean) / max(scale, 1e-8) for r in rewards]
@@ -127,7 +129,7 @@ def policy_loss(model, episodes: list[Episode], advs: list[float], norm: float, 
                 with torch.no_grad():ref = token_logprobs(reference, x, y)
         values = -a[:, None] * logp.float()
         if reference is not None:
-            delta = torch.where(learn, ref.float() - logp.float(), 0.)
+            delta = torch.where(learn, (ref.float() - logp.float()).clamp(-20.0, 20.0), 0.)
             kl = torch.expm1(delta) - delta
             values = values + kl_beta * kl
             kl_total += float((kl.detach() * learn).sum());token_count += int(learn.sum())
@@ -152,7 +154,8 @@ def evaluate_policy(model, fmt, tasks, cfg, out, step, judge=None):
             if task['reward']=='agent':
                 environment=ToolEnv(task)
                 messages=[dict(role='system',content=environment.describe())]+[m for m in task['messages'] if m['role']!='system']
-                group=[run_agent(model,fmt,messages,ToolEnv(task),cfg.max_new,cfg.max_turns,cfg.temperature,cfg.top_k or None,gen)
+                group=[run_agent(model,fmt,messages,ToolEnv(task),cfg.max_new,cfg.max_turns,cfg.temperature,cfg.top_k or None,gen,
+                                 fast=False if cfg.eager_rollout else None)
                        for _ in range(cfg.eval_samples)]
             else:
                 group = sample_group(model, fmt, task['messages'], cfg.eval_samples, cfg.max_new,
@@ -236,8 +239,11 @@ def train(cfg, judge=None) -> dict:
                 # Match rollout/eval and gradient log-probability arithmetic.
                 block.attn.fuse_qkv=False
     if cfg.policy_optimizer == 'adamw':
+        from lm.layers.moe import MoE
         optimizers = [torch.optim.AdamW(model.parameters(),lr=cfg.learning_rate,weight_decay=0.,fused=device.type=='cuda')]
         for group in optimizers[0].param_groups:group['base_lr']=cfg.learning_rate
+        if any(isinstance(m, MoE) for m in model.modules()):
+            optimizers[0].register_step_post_hook(lambda optimizer, args, kwargs: model.update_balance())
     else:optimizers = optimizers_from_args(model, cfg)
     start_step = resume(out / 'ckpt.pt', model, optimizers, device) if cfg.resume else 0
     (out / "config.json").write_text(json.dumps({"rl": vars(cfg),"steps":cfg.steps, "model": json.loads(model.cfg.to_json())}, ensure_ascii=False, indent=1),
@@ -288,87 +294,91 @@ def train(cfg, judge=None) -> dict:
         writer = SummaryWriter(cfg.tensorboard_dir or str(out/'tensorboard'),flush_secs=2)
         writer.add_text('run/config',json.dumps(vars(cfg),indent=2),0)
         if baseline:writer.add_scalar('rl/heldout_mean_reward',baseline['mean_reward'],0)
-    with open(out / "log.jsonl", "a", encoding="utf-8") as log:
-        for step in range(start_step, cfg.steps):
-            t0 = time.perf_counter()
-            batch = [tasks[i] for i in rng.choice(len(tasks), size=min(cfg.prompts_per_step, len(tasks)), replace=False,p=sampling_weights)]
-            groups = []
-            for task in batch:
-                if task["reward"] == "agent":
-                    env = ToolEnv(task)
-                    messages = [{"role": "system", "content": env.describe()}] + [m for m in task["messages"] if m["role"] != "system"]
-                    groups.append([run_agent(model, fmt, messages, ToolEnv(task), cfg.max_new, cfg.max_turns, cfg.temperature, top_k, gen)
-                                   for _ in range(cfg.group_size)])
-                else:
-                    with autocast(device):
-                        groups.append(sample_group(model, fmt, task["messages"], cfg.group_size, cfg.max_new, cfg.temperature, top_k, gen,
-                                                   fast=False if cfg.eager_rollout else None))
-            rollout_s = time.perf_counter() - t0
-            rewards = score(batch, groups, judge, cfg.poetry_meter_weight)
-            if cfg.unfinished_penalty:
-                rewards = [[value - cfg.unfinished_penalty * (not episode.finished)
-                            for value, episode in zip(values, group)] for values, group in zip(rewards, groups)]
-            if cfg.record_rollouts:
-                record=dict(step=step+1,groups=[dict(prompt=t['messages'][0]['content'],answer=t.get('answer'),
-                    rewards=rs,responses=[e.text for e in group],finished=[e.finished for e in group])
-                    for t,group,rs in zip(batch,groups,rewards)])
-                with (out/'rollouts.jsonl').open('a',encoding='utf-8') as traces:traces.write(json.dumps(record,ensure_ascii=False)+'\n')
+    try:
+        with open(out / "log.jsonl", "a", encoding="utf-8") as log:
+            for step in range(start_step, cfg.steps):
+                t0 = time.perf_counter()
+                batch = [tasks[i] for i in rng.choice(len(tasks), size=min(cfg.prompts_per_step, len(tasks)), replace=False,p=sampling_weights)]
+                groups = []
+                for task in batch:
+                    if task["reward"] == "agent":
+                        env = ToolEnv(task)
+                        messages = [{"role": "system", "content": env.describe()}] + [m for m in task["messages"] if m["role"] != "system"]
+                        with autocast(device):
+                            groups.append([run_agent(model, fmt, messages, ToolEnv(task), cfg.max_new, cfg.max_turns, cfg.temperature, top_k, gen,
+                                                     fast=False if cfg.eager_rollout else None)
+                                           for _ in range(cfg.group_size)])
+                    else:
+                        with autocast(device):
+                            groups.append(sample_group(model, fmt, task["messages"], cfg.group_size, cfg.max_new, cfg.temperature, top_k, gen,
+                                                       fast=False if cfg.eager_rollout else None))
+                rollout_s = time.perf_counter() - t0
+                rewards = score(batch, groups, judge, cfg.poetry_meter_weight)
+                if cfg.unfinished_penalty:
+                    rewards = [[value - cfg.unfinished_penalty * (not episode.finished)
+                                for value, episode in zip(values, group)] for values, group in zip(rewards, groups)]
+                if cfg.record_rollouts:
+                    record=dict(step=step+1,groups=[dict(prompt=last_user(t['messages']),answer=t.get('answer'),
+                        rewards=rs,responses=[e.text for e in group],finished=[e.finished for e in group])
+                        for t,group,rs in zip(batch,groups,rewards)])
+                    with (out/'rollouts.jsonl').open('a',encoding='utf-8') as traces:traces.write(json.dumps(record,ensure_ascii=False)+'\n')
 
-            set_lr_scale(optimizers, (1. if cfg.policy_optimizer=='adamw' else cfg.lr_mult) * min(1.0, (step + 1) / max(1, cfg.warmup_steps)))
-            episodes, advs = [], []
-            for group, rs in zip(groups, rewards):
-                for ep, a in zip(group, advantages(rs,normalize=cfg.algorithm=='grpo')):
-                    if a != 0 or reference is not None:
-                        episodes.append(ep)
-                        advs.append(a)
-            n_total = sum(len(g) for g in groups)
-            loss = 0.0
-            metrics = {}
-            if episodes:
-                model.train()
-                loss = policy_loss(model, episodes, advs, norm=n_total if cfg.algorithm=='grpo' else n_total*cfg.max_new,
-                                   micro_batch=cfg.micro_batch,device=device,reference=reference,kl_beta=cfg.kl_beta,
-                                   grpo=cfg.algorithm=='grpo',metrics=metrics)
-                if not math.isfinite(loss):
-                    raise RuntimeError(f"第 {step} 步的损失变成了 {loss}")
-                grad_norm=torch.nn.utils.clip_grad_norm_(model.parameters(),cfg.max_grad_norm,error_if_nonfinite=True)
-                metrics['grad_norm']=float(grad_norm)
-                step_optimizers(optimizers)
-            flat = [r for rs in rewards for r in rs]
-            by_kind = {}
-            for task, rs in zip(batch, rewards):
-                by_kind.setdefault(task["reward"], []).extend(rs)
-            stats = dict(step=step + 1, reward=round(sum(flat) / len(flat), 4), loss=round(loss, 5),
-                         by_kind={k: round(sum(v) / len(v), 4) for k, v in by_kind.items()},
-                         learned_groups=sum(any(a != 0 for a in advantages(rs)) for rs in rewards),
-                         response_tokens=round(sum(sum(e.learn) for g in groups for e in g) / n_total, 1),
-                         finished=round(sum(e.finished for g in groups for e in g) / n_total, 3),
-                         judge_failures=judge.failures if judge is not None else 0,
-                         rollout_s=round(rollout_s, 1), step_s=round(time.perf_counter() - t0, 1),**metrics)
-            total_learned_groups += stats['learned_groups']
-            if device.type=='cuda':stats['peak_memory_gib']=torch.cuda.max_memory_allocated()/2**30
-            log.write(json.dumps(stats, ensure_ascii=False) + "\n")
-            log.flush()
-            if writer:
-                for key in ['reward','learned_groups','sampled_kl','grad_norm','response_tokens','finished','step_s','peak_memory_gib']:
-                    if key in stats:writer.add_scalar('rl/'+key,stats[key],step+1)
-            if (step + 1) % cfg.log_every == 0 or step + 1 == cfg.steps:
-                kinds = "，".join(f"{k} {v:+.3f}" for k, v in stats["by_kind"].items())
-                print(f"第 {step + 1:>5} 步  平均奖励 {stats['reward']:+.4f}（{kinds}）  回答平均 {stats['response_tokens']} 词  "
-                      f"写完的 {stats['finished']:.0%}  采样 {stats['rollout_s']}s / 共 {stats['step_s']}s", flush=True)
-            if evaluation and ((step+1)%cfg.eval_every==0 or step+1==cfg.steps):
-                report=evaluate_policy(model,fmt,evaluation,cfg,out,step+1,judge)
-                if writer:writer.add_scalar('rl/heldout_mean_reward',report['mean_reward'],step+1)
-                eligible = not cfg.best_trained_only or total_learned_groups > 0
-                if eligible and report['mean_reward'] > best_reward:
-                    best_reward, best_step = report['mean_reward'], step + 1
-                    save_checkpoint(out / 'best.pt', model, [], step + 1, rl_config=vars(cfg), heldout_reward=best_reward)
-            if (step + 1) % cfg.save_every == 0 or step + 1 == cfg.steps:
-                save_checkpoint(out / 'ckpt.pt', model, optimizers, step + 1, rl_config=vars(cfg), rng=rng_state(),
-                                rl_progress=dict(sample_rng=rng.bit_generator.state, token_rng=gen.get_state() if gen is not None else None,
-                                                 best_reward=best_reward, best_step=best_step,
-                                                 total_learned_groups=total_learned_groups))
-    if writer:writer.close()
+                set_lr_scale(optimizers, (1. if cfg.policy_optimizer=='adamw' else cfg.lr_mult) * min(1.0, (step + 1) / max(1, cfg.warmup_steps)))
+                episodes, advs = [], []
+                for group, rs in zip(groups, rewards):
+                    for ep, a in zip(group, advantages(rs,normalize=cfg.algorithm=='grpo')):
+                        if a != 0 or reference is not None:
+                            episodes.append(ep)
+                            advs.append(a)
+                n_total = sum(len(g) for g in groups)
+                loss = 0.0
+                metrics = {}
+                if episodes:
+                    model.train()
+                    loss = policy_loss(model, episodes, advs, norm=n_total if cfg.algorithm=='grpo' else n_total*cfg.max_new,
+                                       micro_batch=cfg.micro_batch,device=device,reference=reference,kl_beta=cfg.kl_beta,
+                                       grpo=cfg.algorithm=='grpo',metrics=metrics)
+                    if not math.isfinite(loss):
+                        raise RuntimeError(f"第 {step} 步的损失变成了 {loss}")
+                    grad_norm=torch.nn.utils.clip_grad_norm_(model.parameters(),cfg.max_grad_norm,error_if_nonfinite=True)
+                    metrics['grad_norm']=float(grad_norm)
+                    step_optimizers(optimizers)
+                flat = [r for rs in rewards for r in rs]
+                by_kind = {}
+                for task, rs in zip(batch, rewards):
+                    by_kind.setdefault(task["reward"], []).extend(rs)
+                stats = dict(step=step + 1, reward=round(sum(flat) / len(flat), 4), loss=round(loss, 5),
+                             by_kind={k: round(sum(v) / len(v), 4) for k, v in by_kind.items()},
+                             learned_groups=sum(any(a != 0 for a in advantages(rs)) for rs in rewards),
+                             response_tokens=round(sum(sum(e.learn) for g in groups for e in g) / n_total, 1),
+                             finished=round(sum(e.finished for g in groups for e in g) / n_total, 3),
+                             judge_failures=judge.failures if judge is not None else 0,
+                             rollout_s=round(rollout_s, 1), step_s=round(time.perf_counter() - t0, 1),**metrics)
+                total_learned_groups += stats['learned_groups']
+                if device.type=='cuda':stats['peak_memory_gib']=torch.cuda.max_memory_allocated()/2**30
+                log.write(json.dumps(stats, ensure_ascii=False) + "\n")
+                log.flush()
+                if writer:
+                    for key in ['reward','learned_groups','sampled_kl','grad_norm','response_tokens','finished','step_s','peak_memory_gib']:
+                        if key in stats:writer.add_scalar('rl/'+key,stats[key],step+1)
+                if (step + 1) % cfg.log_every == 0 or step + 1 == cfg.steps:
+                    kinds = "，".join(f"{k} {v:+.3f}" for k, v in stats["by_kind"].items())
+                    print(f"第 {step + 1:>5} 步  平均奖励 {stats['reward']:+.4f}（{kinds}）  回答平均 {stats['response_tokens']} 词  "
+                          f"写完的 {stats['finished']:.0%}  采样 {stats['rollout_s']}s / 共 {stats['step_s']}s", flush=True)
+                if evaluation and ((step+1)%cfg.eval_every==0 or step+1==cfg.steps):
+                    report=evaluate_policy(model,fmt,evaluation,cfg,out,step+1,judge)
+                    if writer:writer.add_scalar('rl/heldout_mean_reward',report['mean_reward'],step+1)
+                    eligible = not cfg.best_trained_only or total_learned_groups > 0
+                    if eligible and report['mean_reward'] > best_reward:
+                        best_reward, best_step = report['mean_reward'], step + 1
+                        save_checkpoint(out / 'best.pt', model, [], step + 1, rl_config=vars(cfg), heldout_reward=best_reward)
+                if (step + 1) % cfg.save_every == 0 or step + 1 == cfg.steps:
+                    save_checkpoint(out / 'ckpt.pt', model, optimizers, step + 1, rl_config=vars(cfg), rng=rng_state(),
+                                    rl_progress=dict(sample_rng=rng.bit_generator.state, token_rng=gen.get_state() if gen is not None else None,
+                                                     best_reward=best_reward, best_step=best_step,
+                                                     total_learned_groups=total_learned_groups))
+    finally:
+        if writer:writer.close()
     (out/'summary.json').write_text(json.dumps(dict(step=cfg.steps,best_step=best_step,
         best_reward=best_reward if math.isfinite(best_reward) else None,stats=stats,
         total_learned_groups=total_learned_groups,

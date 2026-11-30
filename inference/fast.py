@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from lm import LanguageModel
+from lm.layers.attention import reference_attention
 from lm.layers.hyper import read_streams, write_streams
 from lm.layers.rotary import apply_rotary
 
@@ -36,19 +37,25 @@ def _attention(attn, h, cos, sin, k_cache, v_cache, pos, positions):
     q = attn.q(h).view(B, T, attn.n_heads, attn.head_dim).transpose(1, 2)
     k = attn.k(h).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
     v = attn.v(h).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
-    q, k = apply_rotary(attn.q_norm(q), cos, sin), apply_rotary(attn.k_norm(k), cos, sin)
+    q, k = attn.q_norm(q), attn.k_norm(k)
+    if attn.rope:
+        q, k = apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
     k_cache.index_copy_(2, pos, k.to(k_cache.dtype))
     v_cache.index_copy_(2, pos, v.to(v_cache.dtype))
     visible = positions[None, :] <= pos[:, None]                      # (T, 最大长度)
     if attn.window is not None:
         visible = visible & (positions[None, :] > pos[:, None] - attn.window)
-    out = F.scaled_dot_product_attention(q, k_cache.to(q.dtype), v_cache.to(q.dtype), attn_mask=visible, enable_gqa=True)
+    if attn.sink is not None:
+        out = attn.with_sink(*reference_attention(q, k_cache.to(q.dtype), v_cache.to(q.dtype), attn_mask=visible))
+    else:
+        out = F.scaled_dot_product_attention(q, k_cache.to(q.dtype), v_cache.to(q.dtype), attn_mask=visible, enable_gqa=True)
     return attn.proj(out.transpose(1, 2).reshape(B, T, -1))
 
 
 def forward_static(model: LanguageModel, idx: torch.Tensor, pos: torch.Tensor, state: StaticState) -> torch.Tensor:
     """idx: (B, T)，pos: (T,) 这几个词的位置。返回最后一个位置的 logits (B, 词表)，并更新 state。"""
     cos, sin = model.rope_cos[pos], model.rope_sin[pos]
+    long_cos, long_sin = model.rope_cos_long[pos], model.rope_sin_long[pos]
     sources, memory = [model.embed_norm(model.embed(idx))], None
     if model.memory is not None:
         per_order = model.memory(idx, state.history)
@@ -63,7 +70,8 @@ def forward_static(model: LanguageModel, idx: torch.Tensor, pos: torch.Tensor, s
         a, f = 2 * i, 2 * i + 1
         if block.engram is not None:
             x = block.engram(x, memory)
-        h = _attention(block.attn, block.attn_norm(read_streams(x, pre[a])), cos, sin, state.k[i], state.v[i], pos, state.positions)
+        c, s = (long_cos, long_sin) if block.long else (cos, sin)
+        h = _attention(block.attn, block.attn_norm(read_streams(x, pre[a])), c, s, state.k[i], state.v[i], pos, state.positions)
         x = write_streams(x, h, res[a], post[a])
         out = block.ffn(block.ffn_norm(read_streams(x, pre[f])))
         out = out[0] if isinstance(out, tuple) else out
@@ -90,24 +98,31 @@ class FastGenerator:
         model.eval()
         dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         B, T = idx.shape
-        state = StaticState(model, B, dtype, device)
-        stops = None if eos_id is None else torch.tensor([eos_id] if isinstance(eos_id, int) else list(eos_id), device=device)
-        done = torch.zeros(B, dtype=torch.bool, device=device)
-        autocast = torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.autocast("cpu", enabled=False)
-        with autocast:
-            logits = forward_static(model, idx, torch.arange(T, device=device), state)  # 提示整段一次算完（不编译）
-            for t in range(min(max_new_tokens, model.cfg.max_seq_len - T)):
-                step = sample_next(logits, temperature, top_k, top_p, generator)
-                idx = torch.cat([idx, step], dim=1)
-                if stops is not None:
-                    done |= torch.isin(step.squeeze(1), stops)
-                    if done.all():
+        if T <= 0:
+            raise ValueError("输入序列不能为空")
+        if T > model.cfg.max_seq_len:
+            raise ValueError(f"输入长度 {T} 超过了模型上限 {model.cfg.max_seq_len}")
+        try:
+            state = StaticState(model, B, dtype, device)
+            stops = None if eos_id is None else torch.tensor([eos_id] if isinstance(eos_id, int) else list(eos_id), device=device)
+            done = torch.zeros(B, dtype=torch.bool, device=device)
+            autocast = torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.autocast("cpu", enabled=False)
+            with autocast:
+                logits = forward_static(model, idx, torch.arange(T, device=device), state)  # 提示整段一次算完（不编译）
+                limit = min(max_new_tokens, model.cfg.max_seq_len - T)
+                for t in range(limit):
+                    step = sample_next(logits, temperature, top_k, top_p, generator)
+                    idx = torch.cat([idx, step], dim=1)
+                    if stops is not None:
+                        done |= torch.isin(step.squeeze(1), stops)
+                        if done.all():
+                            break
+                    if t + 1 >= limit:
                         break
-                if T + t + 1 >= model.cfg.max_seq_len:
-                    break
-                logits = self.step(model, step, torch.tensor([T + t], device=device), state).clone()
-        model.train(was_training)
-        return idx
+                    logits = self.step(model, step, torch.tensor([T + t], device=device), state).clone()
+            return idx
+        finally:
+            model.train(was_training)
 
 
 def fast_generate(model: LanguageModel, idx: torch.Tensor, max_new_tokens: int, **kw) -> torch.Tensor:

@@ -62,7 +62,7 @@ def main(argv=None):
     step = int(state['step'])
     progress = state.get('training_progress') or {}
     train_config = state.get('train_config') or {}
-    trained_tokens = progress.get('consumed_rows', step * train_config.get('batch_size', 16) * train_config.get('grad_accum', 1)) * progress.get('seq_len', train_config.get('seq_len', 2048))
+    trained_tokens = progress.get('consumed_rows', step * train_config.get('batch_size', 16) * train_config.get('grad_accum', 1) * train_config.get('world_size', 1)) * progress.get('seq_len', train_config.get('seq_len', 2048))
     lineage=args.checkpoint.parent/'lineage.json'
     if lineage.exists():trained_tokens+=json.loads(lineage.read_text(encoding='utf-8'))['source_tokens']
     model = LanguageModel(ModelConfig.from_json(state['model_config']))

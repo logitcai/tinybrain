@@ -18,12 +18,14 @@ _BASE = {5: {"A": "11001", "B": "00110", "C": "00011", "D": "11100"},
          7: {"A": "0011001", "B": "1100110", "C": "1100011", "D": "0011100"}}
 _ORDERS = ("ABCD", "CDAB")
 _HAN = re.compile(r"[一-鿿]")
-_SAME_RHYME = {"ing": "in", "eng": "en", "ong": "eng", "ie": "e", "ve": "e", "ue": "e", "o": "e", "uo": "e", "ui": "ei", "iu": "ou"}
+_SAME_RHYME = {"ing": "in", "eng": "en", "ong": "en", "ie": "e", "ve": "e", "ue": "e", "o": "e", "uo": "e", "ui": "ei", "iu": "ou"}
+_TITLE_LINE = re.compile(r"^\s*《[^》\n]+》\s*\n")
 
 
 def lines_of(text: str) -> list[str]:
-    """按标点和换行切成句，每句只留汉字。"""
-    return [s for s in ("".join(_HAN.findall(p)) for p in re.split(r"[，。！？；、,.!?;\n]", text)) if s]
+    """按标点和换行切成句，每句只留汉字；去掉独立成行的《标题》。"""
+    cleaned = _TITLE_LINE.sub("", text, count=1)
+    return [s for s in ("".join(_HAN.findall(p)) for p in re.split(r"[，。！？；、,.!?;\n]", cleaned)) if s]
 
 
 def tone_of(ch: str) -> int | None:
@@ -73,8 +75,9 @@ def check(text: str, form: str) -> dict:
         return result
     ends = [lines[i][-1] for i in range(1, n_lines, 2)]
     rhymes = [rhyme_of(c) for c in ends]
-    common = max(set(rhymes), key=rhymes.count)
-    result["rhyme"] = sum(r == common and tone_of(c) == 0 for r, c in zip(rhymes, ends)) / len(ends)
+    ping_rhymes = [r for r, c in zip(rhymes, ends) if tone_of(c) == 0]
+    best = max((ping_rhymes.count(r) for r in dict.fromkeys(ping_rhymes)), default=0)
+    result["rhyme"] = (best / len(ends)) if best >= 2 else 0.0
     result["tones"] = _tone_score(lines, length)
     result["score"] = 0.3 + 0.35 * result["rhyme"] + 0.35 * result["tones"]
     return result
