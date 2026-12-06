@@ -19,3 +19,13 @@ dist/
 
 # 测试只留在本地，不发布
 tests/
+
+# 密钥、日志与本地临时数据库
+.env
+.env.*
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm

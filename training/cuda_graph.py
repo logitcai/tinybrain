@@ -12,12 +12,12 @@ class OptimizerGraph:
         self.params = []
         self.grads = []
         for opt in optimizers:
-            if not isinstance(opt, (torch.optim.Adam, Muon)):
-                raise ValueError("优化器图目前支持融合 Adam 和项目里的 Muon")
+            if not isinstance(opt, (torch.optim.Adam, torch.optim.AdamW, Muon)):
+                raise ValueError("优化器图目前支持融合 Adam / AdamW 和项目里的 Muon")
             for group in opt.param_groups:
                 device = group['params'][0].device
                 group['lr'] = torch.as_tensor(group['lr'], dtype=torch.float32, device=device).clone()
-                if isinstance(opt, torch.optim.Adam):
+                if isinstance(opt, (torch.optim.Adam, torch.optim.AdamW)):
                     group['capturable'] = True
 
     @torch.no_grad()

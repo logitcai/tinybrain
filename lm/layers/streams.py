@@ -19,10 +19,13 @@ class StreamEntry(nn.Module):
         self.key_norm = RMSNorm(key_dim)
         self.query = nn.Parameter(torch.randn(n_streams, key_dim))  # 随机起步，各条流一开始就不一样
 
-    def forward(self, sources: torch.Tensor) -> torch.Tensor:
-        """sources: (B, T, 来源数, d) → (B, T, n, d)"""
+    def forward(self, sources: torch.Tensor, source_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """sources: (B, T, 来源数, d) → (B, T, n, d)。source_mask 为 True 的来源才参与 softmax。"""
         keys = self.key_norm(self.key(sources))
-        weights = torch.softmax(torch.einsum("btsk,mk->btms", keys, self.query.to(keys.dtype)) / math.sqrt(keys.size(-1)), dim=-1)
+        scores = torch.einsum("btsk,mk->btms", keys, self.query.to(keys.dtype)) / math.sqrt(keys.size(-1))
+        if source_mask is not None:
+            scores = scores.masked_fill(~source_mask, float("-inf"))
+        weights = torch.softmax(scores, dim=-1)
         return torch.einsum("btms,btsd->btmd", weights, sources)
 
 

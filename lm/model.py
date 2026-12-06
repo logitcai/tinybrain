@@ -10,6 +10,7 @@ from .config import ModelConfig
 from .checkpointing import checkpoint_block
 from .layers.attention import DocMask, LayerCache
 from .layers.block import Block
+from .layers.canon import CanonCache, CanonConv
 from .layers.engram import EngramMemory
 from .layers.hyper import HyperConnections
 from .layers.norm import RMSNorm
@@ -25,10 +26,13 @@ class Output(NamedTuple):
 
 
 class DecodeState:
-    """逐词生成时要记住的东西：每层注意力的键值缓存、已经走到第几个位置、最近几个词（Engram 查表用）。"""
+    """逐词生成时要记住的东西：每层注意力的键值缓存、Canon 移位缓存、已经走到第几个位置、最近几个词（Engram 查表用）。"""
 
     def __init__(self, n_layers: int):
         self.layers = [LayerCache() for _ in range(n_layers)]
+        self.canon_a = [CanonCache() for _ in range(n_layers)]
+        self.canon_c = [CanonCache() for _ in range(n_layers)]
+        self.engram_conv = CanonCache()
         self.pos = 0
         self.history = None
 
@@ -46,9 +50,12 @@ class LanguageModel(nn.Module):
         self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.embed_norm = RMSNorm(cfg.dim)
         self.memory = None
+        self.engram_conv = None
         if cfg.engram_orders:
             self.memory = EngramMemory(cfg.vocab_size, cfg.engram_orders, cfg.engram_heads, cfg.engram_head_dim, cfg.engram_rows,
-                                       doc_eos=cfg.doc_eos)
+                                       doc_eos=cfg.doc_eos, canon=cfg.engram_canon)
+            if cfg.engram_conv:
+                self.engram_conv = CanonConv(cfg.engram_dim, cfg.canon_kernel, activation="silu", pre_norm=True)
             # 每个阶数的记忆各自投影成一份「来源」，和词向量一起交给入口
             self.memory_proj = nn.ModuleList(nn.Linear(cfg.engram_heads * cfg.engram_head_dim, cfg.dim, bias=False) for _ in cfg.engram_orders)
             self.memory_norms = nn.ModuleList(RMSNorm(cfg.dim) for _ in cfg.engram_orders)
@@ -81,6 +88,12 @@ class LanguageModel(nn.Module):
                 nn.init.zeros_(p)  # 起步时虚拟键和其他键同等地位，由训练决定每个头要不要用它
             elif name == "head.weight":
                 nn.init.normal_(p, std=0.001)
+            elif name.endswith(".attn.gate.weight"):
+                nn.init.zeros_(p)
+            elif name.endswith(".attn.gate.bias"):
+                nn.init.constant_(p, 2.0)
+            elif (".canon_" in name or name.startswith("engram_conv.")) and name.endswith(".weight"):
+                nn.init.zeros_(p)
             elif leaf in ("proj", "value") or ".w_out." in name or name.endswith(".w_out") or (leaf == "up" and "ffn" in name):
                 nn.init.zeros_(p)
             elif leaf in ("pre_logit", "post_logit", "res_logit", "query"):
@@ -102,14 +115,27 @@ class LanguageModel(nn.Module):
         cos, sin = self.rope_cos[pos:pos + T], self.rope_sin[pos:pos + T]
         long_cos, long_sin = self.rope_cos_long[pos:pos + T], self.rope_sin_long[pos:pos + T]
         # 文档掩码：结束符算下一篇的第一个词，所以「第几篇」就是到这个位置为止（含）出现过几个结束符。逐词生成时不用。
-        docs = DocMask((idx == self.cfg.doc_eos).cumsum(1)) if self.cfg.doc_eos >= 0 and state is None else None
+        doc_ids = (idx == self.cfg.doc_eos).cumsum(1) if self.cfg.doc_eos >= 0 and state is None else None
+        docs = DocMask(doc_ids) if doc_ids is not None else None
 
         sources, memory = [self.embed_norm(self.embed(idx))], None
+        source_mask = None
         if self.memory is not None:
             per_order = self.memory(idx, state.history if state is not None else None)  # (B, T, 阶数, 宽)
-            sources += [norm(proj(per_order[:, :, o])) for o, (proj, norm) in enumerate(zip(self.memory_proj, self.memory_norms))]
             memory = per_order.flatten(2)
-        x = self.entry(torch.stack(sources, dim=2))  # (B, T, 流数, d)
+            if self.engram_conv is not None:
+                memory = self.engram_conv(memory, doc_ids=doc_ids, cache=state.engram_conv if state is not None else None)
+                per_order = memory.view(B, T, len(self.cfg.engram_orders), -1)
+            sources += [norm(proj(per_order[:, :, o])) for o, (proj, norm) in enumerate(zip(self.memory_proj, self.memory_norms))]
+            if self.training and self.cfg.engram_dropout > 0.0 and state is None:
+                keep = torch.rand(B, device=idx.device) >= self.cfg.engram_dropout
+                memory = memory * keep[:, None, None].to(memory.dtype)
+                source_mask = torch.cat(
+                    [torch.ones((B, 1), dtype=torch.bool, device=idx.device),
+                     keep[:, None].expand(B, len(self.cfg.engram_orders))],
+                    dim=1,
+                )[:, None, None, :]
+        x = self.entry(torch.stack(sources, dim=2), source_mask=source_mask)  # (B, T, 流数, d)
 
         maps = self.hyper.mappings(x.dtype)
         balance = x.new_zeros((), dtype=torch.float32)
@@ -128,9 +154,12 @@ class LanguageModel(nn.Module):
                         masks[key] = block.attn.training_mask(T, idx.device, docs)
                     mask, layer_docs = masks[key], None
                 x, b = self.checkpoint_block(block, x, c, s, layer_maps, memory, policy, layer_docs,
-                                             mask=mask, run=self.compiled_block)
+                                             mask=mask, run=self.compiled_block, doc_ids=doc_ids)
             else:
-                x, b = block(x, c, s, maps, memory, state.layers[i] if state is not None else None, docs=docs)
+                x, b = block(x, c, s, maps, memory, state.layers[i] if state is not None else None, docs=docs,
+                             canon_a_cache=state.canon_a[i] if state is not None else None,
+                             canon_c_cache=state.canon_c[i] if state is not None else None,
+                             doc_ids=doc_ids)
             balance = balance + b.float()
         balance = self.cfg.moe_balance_loss * balance
 
@@ -161,11 +190,13 @@ class LanguageModel(nn.Module):
 
     def param_breakdown(self) -> dict:
         """参数量按部件细分，每个参数恰好算进一项。"""
-        rules = [("embed.weight", "词向量"), ("head.weight", "输出层"), ("memory.table", "记忆表"), ("norm", "归一化系数"), ("hyper.", "多流残差系数"),
+        rules = [("embed.weight", "词向量"), ("head.weight", "输出层"), ("memory.table", "记忆表"), ("engram_conv.weight", "记忆短卷积"),
+                 ("norm", "归一化系数"), ("hyper.", "多流残差系数"), (".attn.gate.", "注意力门控"), (".chorus.", "Chorus 记忆适配"),
                  (".attn.", "注意力"), (".ffn.shared.", "共享专家"), (".ffn.w_", "路由专家"), (".ffn.router", "专家路由器"), (".ffn.", "前馈层"),
-                 (".engram.", "记忆注入（值和键的投影）"), ("memory_proj", "记忆来源投影"), ("entry.", "流入口"), ("exit.", "流出口")]
+                 (".canon_", "Canon 横向卷积"), (".engram.", "记忆注入（值和键的投影）"), ("memory_proj", "记忆来源投影"),
+                 ("entry.", "流入口"), ("exit.", "流出口")]
         if self.cfg.moe_latent_dim:
-            rules[9] = (".ffn.", "专家的压缩和还原")
+            rules[12] = (".ffn.", "专家的压缩和还原")
         counts = {label: 0 for _, label in rules}
         for name, p in self.named_parameters():
             counts[next(label for key, label in rules if key in name)] += p.numel()

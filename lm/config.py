@@ -57,10 +57,22 @@ class ModelConfig:
     global_rope_base: float = 0.0
     # 注意力 sink：每个头一个可学的分数，相当于多了一个值为 0 的虚拟键，这个头可以「哪里都不看」（gpt-oss、DeepSeek-V4 的做法）
     attn_sink: bool = False
+    # 架构扩展开关（全部默认关闭以兼容旧 V1 推理存档）
+    engram_conv: bool = False      # Engram 查表后接 RMSNorm + 因果短卷积 + SiLU 残差
+    engram_canon: bool = False     # Engram 查表前用规范词表 ID 映射（NFKC/小写/空白归一）
+    engram_dropout: float = 0.0    # 训练期按样本随机屏蔽 Engram 的概率，迫使主干独立记住事实
+    engram_share: float = 0.45     # 普通前馈预设默认的记忆表占「主干 + 记忆表」比例
+    chorus_layers: tuple = ()      # 在这些层的注意力 V 流注入 Chorus 层自适应记忆
+    chorus_rank: int = 0           # Chorus 重缩放的瓶颈秩（0 表示满秩线性）
+    canon: bool = False            # 注意力与前馈层前加横向邻近词因果深度卷积（Canon-AC）
+    canon_kernel: int = 4          # Canon 横向卷积与 Engram 短卷积的核宽
+    attn_gate: bool = False        # SDPA 输出后接逐头 sigmoid 门控（不依赖 lse，兼容 cuDNN）
+    moe_routed_scale: float = 1.0  # 路由专家归一化权重后的放大倍数（修复 top-k 平均方差缩水）
 
     def __post_init__(self):
         object.__setattr__(self, "engram_orders", tuple(self.engram_orders))
         object.__setattr__(self, "engram_layers", tuple(self.engram_layers) if self.engram_orders else ())
+        object.__setattr__(self, "chorus_layers", tuple(self.chorus_layers) if self.engram_orders else ())
         problems = []
         if self.dim % self.n_heads:
             problems.append(f"dim={self.dim} 不能被 n_heads={self.n_heads} 整除")
@@ -76,6 +88,18 @@ class ModelConfig:
             problems.append(f"engram_orders={self.engram_orders} 里的阶数至少是 2")
         if any(not 0 <= i < self.n_layers for i in self.engram_layers):
             problems.append(f"engram_layers={self.engram_layers} 超出了层数 {self.n_layers}")
+        if any(not 0 <= i < self.n_layers for i in self.chorus_layers):
+            problems.append(f"chorus_layers={self.chorus_layers} 超出了层数 {self.n_layers}")
+        if self.chorus_rank < 0:
+            problems.append(f"chorus_rank={self.chorus_rank} 不能为负数")
+        if not 0.0 <= self.engram_dropout < 1.0:
+            problems.append(f"engram_dropout={self.engram_dropout} 应在 [0, 1) 内")
+        if not 0.0 < self.engram_share < 1.0:
+            problems.append(f"engram_share={self.engram_share} 应在 (0, 1) 内")
+        if self.canon_kernel < 2:
+            problems.append(f"canon_kernel={self.canon_kernel} 至少为 2")
+        if not 0.0 < self.moe_routed_scale < float("inf"):
+            problems.append(f"moe_routed_scale={self.moe_routed_scale} 应为正有限值")
         if self.moe_experts and not 1 <= self.moe_top_k <= self.moe_experts:
             problems.append(f"moe_top_k={self.moe_top_k} 要在 1 和 moe_experts={self.moe_experts} 之间")
         if self.moe_experts and not 0 <= self.moe_dense_layers < self.n_layers:
@@ -124,6 +148,8 @@ class ModelConfig:
         """主干的参数量：除了词向量、输出层、记忆表以外的全部。不用真的建模型就能算。"""
         d, n, mem = self.dim, self.n_streams, self.engram_dim
         attn = 2 * d * d + 2 * d * self.n_kv_heads * self.head_dim  # 注意力的 q、输出投影，加上 k、v
+        if self.attn_gate:
+            attn += d * self.n_heads + self.n_heads                 # 逐头输出门控的权重与偏置
         dense = 2 * d * int(self.ffn_mult * d)
         moe = 0
         if self.moe_experts:
@@ -136,6 +162,14 @@ class ModelConfig:
         total += 2 * d * self.stream_key_dim + (n + 1) * self.stream_key_dim      # 流的入口和出口
         total += len(self.engram_orders) * self.engram_heads * self.engram_head_dim * d  # 每个阶数的记忆投影成一份来源
         total += len(self.engram_layers) * (mem * d + mem * n * d)                # 记忆注入的值投影和各条流的键投影
+        if self.engram_orders and self.engram_conv:
+            total += self.canon_kernel * mem + mem                                # 记忆短卷积权重与前置归一化
+        if self.engram_orders and self.chorus_layers:
+            kv_dim = self.n_kv_heads * self.head_dim
+            scale_params = (d * self.chorus_rank + self.chorus_rank * mem) if self.chorus_rank else (d * mem)
+            total += len(self.chorus_layers) * (scale_params + mem * kv_dim)      # Chorus 重缩放与投影
+        if self.canon:
+            total += self.n_layers * 2 * self.canon_kernel * d                    # 每层 Canon-A 与 Canon-C 卷积权重
         # 归一化的系数：每层两个子层各一组、查询和键各一组；词向量、每份记忆来源、出口前、输出层前各一组；入口出口的键各一组；
         # 记忆表后一组；每处注入两组
         total += self.n_layers * (2 * d + 2 * self.head_dim) + (3 + len(self.engram_orders)) * d + 2 * self.stream_key_dim
@@ -151,7 +185,7 @@ class ModelConfig:
             raise ValueError(f"share 必须在 (0, 1) 内，收到 {share}")
         table = share / (1 - share) * self.trunk_params()
         rows = round(table / (len(self.engram_orders) * self.engram_heads * self.engram_head_dim))
-        return dataclasses.replace(self, engram_rows=rows)
+        return dataclasses.replace(self, engram_rows=rows, engram_share=share)
 
     def with_engram_sparse_share(self, share: float) -> "ModelConfig":
         """MoE 模型：调整记忆表的行数，让记忆表占「每个词用不到的参数」（没选中的专家 + 记忆表）的比例等于 share。"""
@@ -171,29 +205,56 @@ class ModelConfig:
         return cls(**json.loads(text))
 
 
-ENGRAM_SHARE = 0.45         # 普通前馈的模型：记忆表占「主干 + 记忆表」的比例
+ENGRAM_SHARE = 0.25         # 普通前馈的模型：记忆表占「主干 + 记忆表」的比例
 
-# 三档预设，各有各的主干和记忆表。small 的主干约 64M；medium、large 的数字是我提的，还没定。
-# 记忆表：每个哈希取回的向量宽度写在这里，行数由 preset() 算出来（普通前馈按 ENGRAM_SHARE，MoE 按 ENGRAM_SPARSE_SHARE）。
-# large 比 medium 更宽更深，前馈层是 MoE：48 个四分之一宽的路由专家、每个词选 8 个，加 2 个同宽的共享专家（合成一个半宽的），
-# 第 1 层仍是普通前馈；按宽度算的激活比例 20%。参照的是 Granite、OLMoE 的专家数和 DeepSeekMoE、Moonlight 的共享专家与首层做法。
+# 统一预设：RNoPE-SWA + 文档边界 + Canon-AC + SDPA 逐头门控 + Chorus-V + Engram 防劫持。
+# 注意：ModelConfig 数据类保留旧 V1 默认值以维持历史推理存档兼容，预设与新建训练统一使用当前架构。
+_PRESET_COMMON = dict(
+    engram_layers=(),
+    engram_conv=True,
+    engram_canon=True,
+    engram_dropout=0.3,
+    chorus_rank=64,
+    canon=True,
+    global_rope="nope",
+    doc_eos=2,
+    attn_gate=True,
+)
 PRESETS = {
-    "small": dict(dim=768, n_layers=10, n_heads=12, n_kv_heads=3, engram_head_dim=32, engram_layers=(1,)),
-    "medium": dict(dim=1152, n_layers=16, n_heads=16, n_kv_heads=4, engram_head_dim=48, engram_layers=(1, 8)),
-    "large": dict(dim=1280, n_layers=20, n_heads=20, n_kv_heads=5, engram_head_dim=64, engram_layers=(1, 10),
-                  moe_experts=48, moe_top_k=8, moe_hidden_mult=0.25, moe_shared_mult=0.5, moe_dense_layers=1),
+    "small": dict(
+        dim=768, n_layers=16, n_heads=12, n_kv_heads=3, engram_head_dim=32, engram_share=0.25,
+        chorus_layers=(0, 2, 4, 6, 8, 10, 12, 14), **_PRESET_COMMON,
+    ),
+    "medium": dict(
+        dim=1024, n_layers=24, n_heads=16, n_kv_heads=4, engram_head_dim=48, engram_share=0.25,
+        chorus_layers=(0, 4, 8, 12, 16, 20), **_PRESET_COMMON,
+    ),
+    "large": dict(
+        dim=1280, n_layers=24, n_heads=20, n_kv_heads=5, engram_head_dim=64,
+        moe_experts=48, moe_top_k=8, moe_hidden_mult=0.25, moe_shared_mult=0.5, moe_dense_layers=1,
+        moe_packed=True, moe_clip=10.0, moe_routed_scale=2.0, engram_sparse_share=0.25,
+        chorus_layers=(0, 4, 8, 12, 16, 20), **_PRESET_COMMON,
+    ),
 }
-
-# large 留给原布局的存档；预算名是语料规模，参数仍可用 --set 覆盖。
-PRESETS["large20b"] = dict(PRESETS["large"], moe_packed=True, moe_clip=10.0)
-PRESETS["large60b"] = dict(PRESETS["large20b"], moe_experts=96, engram_sparse_share=0.20)
+PRESETS["large20b"] = dict(PRESETS["large"])
+PRESETS["large60b"] = dict(PRESETS["large"], moe_experts=96, engram_sparse_share=0.20)
 
 
-def preset(name: str, vocab_size: int, engram_share: float = ENGRAM_SHARE, **overrides) -> ModelConfig:
-    """按预设建配置。没有明说 engram_rows 时，记忆表的行数：普通前馈的模型按 engram_share，MoE 模型按 engram_sparse_share。"""
+def preset(name: str, vocab_size: int, engram_share: float | None = None, **overrides) -> ModelConfig:
+    """按预设建模型配置。没有明说 engram_rows 时，记忆表的行数：普通前馈的模型按 engram_share，MoE 模型按 engram_sparse_share。"""
     if name not in PRESETS:
         raise ValueError(f"没有 {name!r} 这个预设，可选：{', '.join(PRESETS)}")
-    cfg = ModelConfig(vocab_size=vocab_size, **{**PRESETS[name], **overrides})
+    merged = {**PRESETS[name], **overrides}
+    if "n_layers" in overrides:
+        if "chorus_layers" not in overrides and merged.get("chorus_layers"):
+            merged["chorus_layers"] = tuple(i for i in merged["chorus_layers"] if i < merged["n_layers"])
+        if "engram_layers" not in overrides and merged.get("engram_layers"):
+            merged["engram_layers"] = tuple(i for i in merged["engram_layers"] if i < merged["n_layers"])
+    if merged.get("doc_eos", -1) >= vocab_size and "doc_eos" not in overrides:
+        merged["doc_eos"] = -1
+    cfg = ModelConfig(vocab_size=vocab_size, **merged)
     if "engram_rows" in overrides:
         return cfg
-    return cfg.with_engram_sparse_share(cfg.engram_sparse_share) if cfg.moe_experts else cfg.with_engram_share(engram_share)
+    if cfg.moe_experts:
+        return cfg.with_engram_sparse_share(cfg.engram_sparse_share)
+    return cfg.with_engram_share(cfg.engram_share if engram_share is None else engram_share)

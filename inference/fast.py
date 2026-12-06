@@ -29,14 +29,22 @@ class StaticState:
         m = model.memory.history_len if model.memory is not None else 0
         self.history = torch.full((batch, m), model.memory.pad_id if model.memory is not None else 0, dtype=torch.long, device=device)
         self.positions = torch.arange(cfg.max_seq_len, device=device)
+        self.engram_conv = (torch.zeros((batch, cfg.canon_kernel - 1, cfg.engram_dim), dtype=dtype, device=device)
+                            if cfg.engram_orders and cfg.engram_conv else None)
+        self.canon_a = ([torch.zeros((batch, cfg.canon_kernel - 1, cfg.dim), dtype=dtype, device=device) for _ in range(cfg.n_layers)]
+                        if cfg.canon else None)
+        self.canon_c = ([torch.zeros((batch, cfg.canon_kernel - 1, cfg.dim), dtype=dtype, device=device) for _ in range(cfg.n_layers)]
+                        if cfg.canon else None)
 
 
-def _attention(attn, h, cos, sin, k_cache, v_cache, pos, positions):
+def _attention(attn, h, cos, sin, k_cache, v_cache, pos, positions, memory=None):
     """h: (B, T, d)；pos: 这 T 个词的位置（长度 T 的张量）。把新的 k、v 写进缓存，查询看缓存里能看的位置。"""
     B, T, _ = h.shape
     q = attn.q(h).view(B, T, attn.n_heads, attn.head_dim).transpose(1, 2)
     k = attn.k(h).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
     v = attn.v(h).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+    if attn.chorus is not None and memory is not None:
+        v = v + attn.chorus(h, memory).view(B, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
     q, k = attn.q_norm(q), attn.k_norm(k)
     if attn.rope:
         q, k = apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
@@ -49,6 +57,8 @@ def _attention(attn, h, cos, sin, k_cache, v_cache, pos, positions):
         out = attn.with_sink(*reference_attention(q, k_cache.to(q.dtype), v_cache.to(q.dtype), attn_mask=visible))
     else:
         out = F.scaled_dot_product_attention(q, k_cache.to(q.dtype), v_cache.to(q.dtype), attn_mask=visible, enable_gqa=True)
+    if attn.gate is not None:
+        out = out * torch.sigmoid(attn.gate(h).float()).transpose(1, 2).unsqueeze(-1).to(out.dtype)
     return attn.proj(out.transpose(1, 2).reshape(B, T, -1))
 
 
@@ -59,8 +69,12 @@ def forward_static(model: LanguageModel, idx: torch.Tensor, pos: torch.Tensor, s
     sources, memory = [model.embed_norm(model.embed(idx))], None
     if model.memory is not None:
         per_order = model.memory(idx, state.history)
-        sources += [norm(proj(per_order[:, :, o])) for o, (proj, norm) in enumerate(zip(model.memory_proj, model.memory_norms))]
         memory = per_order.flatten(2)
+        if model.engram_conv is not None:
+            memory, new_buf = model.engram_conv.step(memory, cache=state.engram_conv)
+            state.engram_conv.copy_(new_buf.to(state.engram_conv.dtype))
+            per_order = memory.view(idx.size(0), idx.size(1), len(model.cfg.engram_orders), -1)
+        sources += [norm(proj(per_order[:, :, o])) for o, (proj, norm) in enumerate(zip(model.memory_proj, model.memory_norms))]
         m = state.history.size(1)
         if m:
             state.history.copy_(torch.cat([state.history, idx], dim=1)[:, -m:])
@@ -71,9 +85,17 @@ def forward_static(model: LanguageModel, idx: torch.Tensor, pos: torch.Tensor, s
         if block.engram is not None:
             x = block.engram(x, memory)
         c, s = (long_cos, long_sin) if block.long else (cos, sin)
-        h = _attention(block.attn, block.attn_norm(read_streams(x, pre[a])), c, s, state.k[i], state.v[i], pos, state.positions)
+        h_in = block.attn_norm(read_streams(x, pre[a]))
+        if block.canon_a is not None:
+            h_in, new_buf = block.canon_a.step(h_in, cache=state.canon_a[i])
+            state.canon_a[i].copy_(new_buf.to(state.canon_a[i].dtype))
+        h = _attention(block.attn, h_in, c, s, state.k[i], state.v[i], pos, state.positions, memory=memory)
         x = write_streams(x, h, res[a], post[a])
-        out = block.ffn(block.ffn_norm(read_streams(x, pre[f])))
+        v_in = block.ffn_norm(read_streams(x, pre[f]))
+        if block.canon_c is not None:
+            v_in, new_buf = block.canon_c.step(v_in, cache=state.canon_c[i])
+            state.canon_c[i].copy_(new_buf.to(state.canon_c[i].dtype))
+        out = block.ffn(v_in)
         out = out[0] if isinstance(out, tuple) else out
         x = write_streams(x, out, res[f], post[f])
     return model.head(model.final_norm(model.exit(x[:, -1:]))).float()[:, -1]

@@ -29,27 +29,37 @@ import argparse
 import ast
 import json
 import math
+import sys
 import time
 from pathlib import Path
 
 import torch
 
 from lm import PRESETS, LanguageModel, ModelConfig, preset
+from lm.layers.engram import canonical_vocab_ids
 
 from .dataset import open_mixed
 from .distributed import Zero, init_distributed
 from .trainer_utils import (add_optimizer_args, autocast, clip_gradients, compile_model, count, decay_scale, format_eta, load_checkpoint, lr_scale,
-                            optimizers_from_args, resume, rows_per_step_of, sanitize_optimizer_groups, saturated_share, save_checkpoint, set_lr_scale,
-                            setup_device, step_optimizers, wsd_scale)
+                            optimizers_from_args, restore_rng, resume, rng_state, rows_per_step_of, sanitize_optimizer_groups, saturated_share,
+                            save_checkpoint, set_lr_scale, setup_device, step_optimizers, wsd_scale)
 
 MODEL_ARGS = ("dim", "n_layers", "n_heads", "n_kv_heads", "max_seq_len", "window", "moe_experts")  # 命令行上能直接改的模型设置
 DEFAULTS = dict(data="data/pretrain_nano.parquet", seq_len=2048, batch_size=8, grad_accum=1, seed=0, final_lr_frac=0.1)
+# 新建预训练默认配方（不覆盖命令行显式指定的参数）
+TRAIN_DEFAULTS = (
+    ("schedule", "--schedule", "wsd"),
+    ("final_lr_frac", "--final-lr-frac", 0.0),
+    ("engram_lr", "--engram-lr", 0.08),
+    ("adam_eps", "--adam-eps", 1e-7),
+    ("muon_ns", "--muon-ns", "polar"),
+)
 # 退火分支不写这几项就取自存档；写了要和存档一样（数据可以换，比如混进对话数据），否则就不是接着主线走了。
 # 批大小和累积看的是乘积：批大小 × 累积 × 卡数 要和主线每步的片段数一样（换了卡数时，批大小和累积要自己写）
 COOLDOWN_INHERIT = ("data", "seq_len", "batch_size", "grad_accum", "seed")
 # 优化器的设置一律取自存档：加载优化器状态时学习率本来就会被存档里的值盖掉
-COOLDOWN_OPTIMIZER = ("optimizer", "lr_mult", "matrix_lr", "embed_lr", "head_lr", "engram_lr", "scalar_lr", "weight_decay", "adam_eps", "clip_grad",
-                      "muon_momentum", "offload_adam")
+COOLDOWN_OPTIMIZER = ("optimizer", "lr_mult", "matrix_lr", "embed_lr", "head_lr", "engram_lr", "engram_wd", "scalar_lr",
+                      "weight_decay", "adam_eps", "clip_grad", "muon_momentum", "muon_ns", "normuon", "offload_adam")
 # 验证批大小不写（0）就取自存档：抽到的验证片段由它决定，和主线一样，退火分支的验证损失才能和主线直接比
 COOLDOWN_VALIDATION = ("eval_batch_size", "eval_micro_batch_size")
 
@@ -182,6 +192,20 @@ def tokens_for(spec: str) -> str:
     return ",".join(parts)
 
 
+def _find_tokenizer_model(train_data, data_spec: str, vocab_size: int) -> Path | None:
+    if train_data.meta.get("tokenizer") != "sentencepiece":
+        return None
+    from inference.tokenizer import DEFAULT_MODEL, Tokenizer
+
+    item = data_spec.split(",")[0]
+    path, sep, weight = item.rpartition(":")
+    first_dir = Path(path if sep and weight.replace(".", "", 1).isdigit() else item)
+    for candidate in (first_dir / "tokenizer.model", DEFAULT_MODEL):
+        if candidate.exists() and Tokenizer(candidate).vocab_size == vocab_size:
+            return candidate
+    return None
+
+
 def train(args) -> dict:
     """跑完训练，返回 {"step", "loss", "val_loss", "tokens"}。用 torchrun 启动时是多卡（ZeRO-1，见 training/distributed.py）。"""
     zero, device = init_distributed(args.device)
@@ -214,6 +238,13 @@ def run_training(args, zero: Zero, device: torch.device) -> dict:
 
     # 模型和优化器
     model, origin = build_model(args, train_data.vocab_size, device, parent)
+    if (not args.init and parent is None and not (args.resume and (out / "ckpt.pt").exists())
+            and model.memory is not None and model.memory.canon_ids is not None):
+        tok_model = _find_tokenizer_model(train_data, args.data, model.cfg.vocab_size)
+        if tok_model is not None:
+            model.memory.set_canon_ids(canonical_vocab_ids(tok_model))
+    if getattr(args, "freeze_engram", False) and model.memory is not None:
+        model.memory.table.weight.requires_grad_(False)
     model.gradient_checkpointing = device.type == "cuda" and not args.no_checkpoint
     model.checkpoint_policy = args.checkpoint_policy
     zero.setup(model)
@@ -247,6 +278,8 @@ def run_training(args, zero: Zero, device: torch.device) -> dict:
         saved = load_checkpoint(out / "ckpt.pt", torch.device("cpu"), mmap=True).get("train_config") or {}
         args.eval_batch_size = saved.get("eval_batch_size") or saved.get("batch_size") or 0
     start_step = (resume(out / "ckpt.pt", model, optimizers, device, rows_per_step, zero.shard) if args.resume else 0) or branch_start
+    if args.resume and (out / "ckpt.pt").exists():
+        restore_rng(load_checkpoint(out / "ckpt.pt", torch.device("cpu"), mmap=True).get("rng"))
     validation = dict(batch_size=args.eval_batch_size or args.batch_size,
                       micro_batch_size=args.eval_micro_batch_size or args.batch_size,
                       seq_len=args.seq_len, batches=args.eval_batches, seed_multiplier=1_000_003)
@@ -336,7 +369,8 @@ def run_training(args, zero: Zero, device: torch.device) -> dict:
             if done % args.save_every == 0 or done == steps:
                 states = zero.gather_optimizer_states(optimizers)  # 多卡时所有卡一起合成，0 号卡写盘
                 if zero.main:
-                    save_checkpoint(out / "ckpt.pt", model, states, done, train_config=vars(args), total_steps=steps, next_lr_scale=schedule(done))
+                    save_checkpoint(out / "ckpt.pt", model, states, done, train_config=vars(args), total_steps=steps,
+                                    next_lr_scale=schedule(done), rng=rng_state())
     finally:
         if log:
             log.close()
@@ -400,6 +434,8 @@ def parse_args(argv=None):
     g.add_argument("--gpu-memory-fraction", type=float, default=0.0, help="限制 PyTorch CUDA 分配预算；0 不限制，例如 0.85 留出驱动和桌面显存")
     g.add_argument("--autotune", action="store_true", help="为固定形状搜索更快的矩阵和注意力内核；首次启动编译更久")
     g.add_argument("--attention-backend", choices=["flex", "cudnn"], default="flex", help="flex：FlexAttention 窗口内核；cudnn：NVIDIA cuDNN 原生窗口前向和反向（要装 .[cudnn]）")
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    explicit = {tok.split("=", 1)[0] for tok in raw_argv if tok.startswith("-")}
     args = p.parse_args(argv)
     if args.init_optimizer_state and (not args.init or args.cooldown_from):
         p.error('--init-optimizer-state requires --init and cannot be combined with --cooldown-from')
@@ -409,6 +445,12 @@ def parse_args(argv=None):
         for key, value in DEFAULTS.items():
             if getattr(args, key) is None:
                 setattr(args, key, value)
+        if not args.init:
+            for attr, flag, value in TRAIN_DEFAULTS:
+                if attr == "muon_ns" and args.optimizer == "native":
+                    continue
+                if flag not in explicit:
+                    setattr(args, attr, value)
         args.run = args.run or f"out/{args.preset}"
         args.out = args.out or str(Path(args.run) / ("anneal" if args.init else "pretrain"))
     return args

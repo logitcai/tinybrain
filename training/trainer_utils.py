@@ -46,7 +46,7 @@ def compile_blocks(model: LanguageModel, *, options=None):
     from lm.checkpointing import block_body, checkpoint_block
 
     settings = dict(fullgraph=True, dynamic=False, options=options)
-    for module in (model.memory, model.entry, model.exit):
+    for module in (model.memory, model.engram_conv, model.entry, model.exit):
         if module is not None:
             module.compile(**settings)
     model.hyper.mappings = torch.compile(model.hyper.mappings, **settings)
@@ -182,7 +182,8 @@ def split_parameters(model: LanguageModel) -> dict[str, list]:
             continue
         if name in named:
             groups[named[name]].append(p)
-        elif p.ndim < 2 or name.rsplit(".", 1)[-1] in SCALARS:
+        elif (p.ndim < 2 or name.rsplit(".", 1)[-1] in SCALARS
+              or ".canon_" in name or name.startswith("engram_conv.") or ".attn.gate." in name):
             groups["scalar"].append(p)
         else:
             groups["matrix"].append(p)
@@ -192,8 +193,9 @@ def split_parameters(model: LanguageModel) -> dict[str, list]:
 def build_optimizers(model: LanguageModel, kind: str = "custom", matrix_lr: float = 0.02, embed_lr: float = 0.3, head_lr: float = 0.004,
                      engram_lr: float = 0.3, scalar_lr: float = 0.01, weight_decay: float = 0.1, momentum: float = 0.95,
                      adam_betas: tuple = (0.8, 0.95), adam_eps: float = 1e-10, muon_momentum_dtype: torch.dtype | None = None,
-                     offload_adam: bool = False) -> list[torch.optim.Optimizer]:
-    """返回 [Adam, Muon]，每个参数恰好归一组。Adam 那几组的学习率按 (dim/768)^-0.5 缩放；权重衰减只作用在矩阵上。
+                     offload_adam: bool = False, engram_wd: float = 0.0, muon_ns: str = "jordan", normuon: bool = False,
+                     freeze_engram: bool = False) -> list[torch.optim.Optimizer]:
+    """返回 [Adam, Muon]，每个参数恰好归一组。Adam 那几组的学习率按 (dim/768)^-0.5 缩放；权重衰减只作用在矩阵上（可选 --engram-wd）。
     每组记下 base_lr，学习率调度按比例缩放它。这些学习率都是起步值，还没有在我们的数据上调过。
 
     显存紧时（比如 16 GB 的卡训 large）：muon_momentum_dtype=torch.bfloat16 让 Muon 的动量省一半；
@@ -201,11 +203,15 @@ def build_optimizers(model: LanguageModel, kind: str = "custom", matrix_lr: floa
     显存里只留参数和梯度。有 MoE 时，Muon 每走一步会顺带调一次路由偏置（model.update_balance）。"""
     if kind not in MUON_KINDS:
         raise ValueError(f"没有 {kind!r} 这种 Muon 路径，可选：{'、'.join(MUON_KINDS)}")
+    if freeze_engram and model.memory is not None:
+        model.memory.table.weight.requires_grad_(False)
     groups = split_parameters(model)
     scale = (model.cfg.dim / 768) ** -0.5
     spec = [("embed", embed_lr), ("head", head_lr), ("engram", engram_lr), ("scalar", scalar_lr)]
     on_cuda = next(model.parameters()).is_cuda  # CUDA 上用融合版的 Adam：一次调用更新所有参数
-    adam_groups = [dict(params=groups[k], lr=lr * scale, name=k) for k, lr in spec if groups[k]]
+    adam_groups = [dict(params=groups[k], lr=lr * scale, weight_decay=(engram_wd if k == "engram" else 0.0), name=k)
+                   for k, lr in spec if groups[k]]
+    adam_cls = torch.optim.AdamW if engram_wd > 0.0 else torch.optim.Adam
     if offload_adam:
         if not on_cuda:
             raise RuntimeError("--offload-adam 只在 CUDA 上用：把 Adam 的状态从显存挪到 CPU")
@@ -213,12 +219,14 @@ def build_optimizers(model: LanguageModel, kind: str = "custom", matrix_lr: floa
             from torchao.optim import CPUOffloadOptimizer
         except ImportError:
             raise RuntimeError("--offload-adam 要装 torchao：pip install torchao") from None
-        adam = CPUOffloadOptimizer(adam_groups, torch.optim.Adam, betas=adam_betas, eps=adam_eps, weight_decay=0.0)
+        adam = CPUOffloadOptimizer(adam_groups, adam_cls, betas=adam_betas, eps=adam_eps, weight_decay=0.0)
     else:
-        adam = torch.optim.Adam(adam_groups, betas=adam_betas, eps=adam_eps, weight_decay=0.0, fused=on_cuda)
+        adam = adam_cls(adam_groups, betas=adam_betas, eps=adam_eps, weight_decay=0.0, fused=on_cuda)
     matrices = [dict(params=groups["matrix"], name="matrix")]
     layers = [m for m in model.modules() if isinstance(m, MoE)]
     if kind == "native":
+        if muon_ns != "jordan" or normuon:
+            raise ValueError("Polar Express（--muon-ns polar）与 NorMuon（--normuon）需要 --optimizer custom")
         if any(m.packed for m in layers):
             raise ValueError("三维专家用 --optimizer custom；使用原生 Muon 时请选二维布局 moe_packed=False")
         if muon_momentum_dtype is not None:
@@ -228,7 +236,8 @@ def build_optimizers(model: LanguageModel, kind: str = "custom", matrix_lr: floa
         muon = torch.optim.Muon(matrices, lr=matrix_lr, momentum=momentum, weight_decay=weight_decay, nesterov=True, ns_steps=5,
                                 adjust_lr_fn="original")
     else:
-        muon = Muon(matrices, lr=matrix_lr, momentum=momentum, weight_decay=weight_decay, momentum_dtype=muon_momentum_dtype)
+        muon = Muon(matrices, lr=matrix_lr, momentum=momentum, weight_decay=weight_decay, momentum_dtype=muon_momentum_dtype,
+                    ns_mode=muon_ns, normuon=normuon)
     legacy = []
     for layer in layers:
         if layer.packed:
@@ -262,9 +271,13 @@ def add_optimizer_args(parser, lr_mult: float = 1.0) -> None:
     g.add_argument("--matrix-lr", type=float, default=0.02, help="Muon：注意力、前馈、专家、各种投影")
     g.add_argument("--embed-lr", type=float, default=0.3, help="词向量")
     g.add_argument("--head-lr", type=float, default=0.004, help="输出层")
-    g.add_argument("--engram-lr", type=float, default=0.3, help="Engram 记忆表（不做权重衰减）")
-    g.add_argument("--scalar-lr", type=float, default=0.01, help="归一化系数、多流残差系数、流入口出口的查询向量")
+    g.add_argument("--engram-lr", type=float, default=0.3, help="Engram 记忆表（默认不做权重衰减）")
+    g.add_argument("--engram-wd", type=float, default=0.0, help="Engram 记忆表的解耦权重衰减；>0 时启用 AdamW")
+    g.add_argument("--scalar-lr", type=float, default=0.01, help="归一化系数、多流残差系数、流入口出口的查询向量、Canon 卷积、注意力门控")
     g.add_argument("--weight-decay", type=float, default=0.1, help="只作用在 Muon 管的矩阵上（解耦：每步先乘 1 − 学习率 × 它）")
+    g.add_argument("--muon-ns", choices=["jordan", "polar"], default="jordan", help="Muon 正交化系数：jordan 或 Polar Express")
+    g.add_argument("--normuon", action="store_true", help="启用 NorMuon 逐行二阶矩方差均衡")
+    g.add_argument("--freeze-engram", action="store_true", help="冻结 Engram 记忆表（退火或知识注入阶段逼梯度进主干）")
     g.add_argument("--adam-eps", type=float, default=1e-10,
                    help="Adam 的 ε。论文 arXiv 2610.31642：ε 越小，正确答案的领先幅度平衡在约 ln(1/ε)；1e-10 时约 23，超过 FP32 的临界值 16.6，"
                         "CUDA 上的融合交叉熵会出现梯度算错的位置；改成 1e-7 能避开，但会改变词向量、输出层、记忆表的学习动态")
@@ -276,7 +289,9 @@ def add_optimizer_args(parser, lr_mult: float = 1.0) -> None:
 def optimizers_from_args(model: LanguageModel, args) -> list[torch.optim.Optimizer]:
     return build_optimizers(model, args.optimizer, matrix_lr=args.matrix_lr, embed_lr=args.embed_lr, head_lr=args.head_lr,
                             engram_lr=args.engram_lr, scalar_lr=args.scalar_lr, weight_decay=args.weight_decay, adam_eps=args.adam_eps,
-                            muon_momentum_dtype=torch.bfloat16 if args.muon_momentum == "bfloat16" else None, offload_adam=args.offload_adam)
+                            muon_momentum_dtype=torch.bfloat16 if args.muon_momentum == "bfloat16" else None, offload_adam=args.offload_adam,
+                            engram_wd=getattr(args, "engram_wd", 0.0), muon_ns=getattr(args, "muon_ns", "jordan"),
+                            normuon=getattr(args, "normuon", False), freeze_engram=getattr(args, "freeze_engram", False))
 
 
 def clip_gradients(params, max_norm: float) -> torch.Tensor | None:

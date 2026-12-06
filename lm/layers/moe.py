@@ -17,9 +17,9 @@ from .feedforward import FeedForward
 
 class MoE(nn.Module):
     def __init__(self, dim: int, n_experts: int, top_k: int, hidden: int, shared_hidden: int, latent_dim: int = 0,
-                 balance_rate: float = 1e-3, packed: bool = False, cap: float = 0.0):
+                 balance_rate: float = 1e-3, packed: bool = False, cap: float = 0.0, routed_scale: float = 1.0):
         super().__init__()
-        self.n_experts, self.top_k, self.balance_rate = n_experts, top_k, balance_rate
+        self.n_experts, self.top_k, self.balance_rate, self.routed_scale = n_experts, top_k, balance_rate, routed_scale
         width = latent_dim or dim
         self.packed, self.cap = packed, cap
         self.shared = FeedForward(dim, shared_hidden, cap)
@@ -44,6 +44,8 @@ class MoE(nn.Module):
         chosen = (scores.detach() + self.balance_bias).topk(k, dim=-1).indices  # (N, k)
         gates = scores.gather(-1, chosen)
         gates = gates / (gates.sum(-1, keepdim=True) + 1e-9)
+        if self.routed_scale != 1.0:
+            gates = gates * self.routed_scale
 
         y, counts = dispatch(z, chosen, gates, self.w_in, self.w_out, self.cap)
         if self.up is not None:

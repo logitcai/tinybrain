@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+from .engram import ChorusV
 from .norm import RMSNorm
 from .rotary import apply_rotary_qk
 
@@ -110,7 +111,8 @@ class LayerCache:
 
 
 class Attention(nn.Module):
-    def __init__(self, dim: int, n_heads: int, n_kv_heads: int, window: int | None = None, rope: bool = True, sink: bool = False):
+    def __init__(self, dim: int, n_heads: int, n_kv_heads: int, window: int | None = None, rope: bool = True, sink: bool = False,
+                 gate: bool = False, chorus_memory_dim: int = 0, chorus_rank: int = 0):
         super().__init__()
         self.n_heads, self.n_kv_heads, self.head_dim, self.window = n_heads, n_kv_heads, dim // n_heads, window
         self.rope = rope
@@ -122,6 +124,13 @@ class Attention(nn.Module):
         # sink：softmax 的分母里多一项 exp(sink)。真实键的权重整体乘上 Z/(Z+e^sink) = sigmoid(lse − sink)，
         # 所以只要拿到每个查询的 log-sum-exp，就能在任何注意力内核后面补上，不用改内核。
         self.sink = nn.Parameter(torch.zeros(n_heads)) if sink else None
+        if gate:
+            self.gate = nn.Linear(dim, n_heads, bias=True)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.constant_(self.gate.bias, 2.0)
+        else:
+            self.gate = None
+        self.chorus = ChorusV(dim, chorus_memory_dim, n_kv_heads * self.head_dim, rank=chorus_rank) if chorus_memory_dim > 0 else None
         self._flex_mask = None
         self._flex_length = 0
         self.fuse_qkv = True
@@ -196,7 +205,7 @@ class Attention(nn.Module):
         return grouped_attention(q, k, v, attn_mask=mask)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: LayerCache | None = None,
-                docs: DocMask | None = None, mask=None) -> torch.Tensor:
+                docs: DocMask | None = None, mask=None, memory: torch.Tensor | None = None) -> torch.Tensor:
         B, T, _ = x.shape
         if self.fuse_qkv and self.training and x.is_cuda and cache is None:
             q_size, kv_size = self.n_heads * self.head_dim, self.n_kv_heads * self.head_dim
@@ -206,6 +215,8 @@ class Attention(nn.Module):
         q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.chorus is not None and memory is not None:
+            v = v + self.chorus(x, memory).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         q, k = self.q_norm(q), self.k_norm(k)
         if self.rope:
             q, k = apply_rotary_qk(q, k, cos, sin)
@@ -221,4 +232,6 @@ class Attention(nn.Module):
         if cache is not None:
             keep = slice(None) if self.window is None else slice(-self.window, None)
             cache.k, cache.v = k[:, :, keep], v[:, :, keep]
+        if self.gate is not None:
+            out = out * torch.sigmoid(self.gate(x).float()).transpose(1, 2).unsqueeze(-1).to(out.dtype)
         return self.proj(out.transpose(1, 2).reshape(B, T, -1))
