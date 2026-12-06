@@ -47,6 +47,7 @@ class LanguageModel(nn.Module):
         self.checkpoint_policy = "full"
         self.checkpoint_block = checkpoint_block
         self.compiled_block = None
+        self.engram_dropout_enabled = True
         self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.embed_norm = RMSNorm(cfg.dim)
         self.memory = None
@@ -127,7 +128,7 @@ class LanguageModel(nn.Module):
                 memory = self.engram_conv(memory, doc_ids=doc_ids, cache=state.engram_conv if state is not None else None)
                 per_order = memory.view(B, T, len(self.cfg.engram_orders), -1)
             sources += [norm(proj(per_order[:, :, o])) for o, (proj, norm) in enumerate(zip(self.memory_proj, self.memory_norms))]
-            if self.training and self.cfg.engram_dropout > 0.0 and state is None:
+            if self.training and self.cfg.engram_dropout > 0.0 and getattr(self, "engram_dropout_enabled", True) and state is None:
                 keep = torch.rand(B, device=idx.device) >= self.cfg.engram_dropout
                 memory = memory * keep[:, None, None].to(memory.dtype)
                 source_mask = torch.cat(

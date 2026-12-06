@@ -60,10 +60,28 @@ FAMOUS_POETS = {"李白", "杜甫", "白居易", "王维", "孟浩然", "李商�
                 "岑参", "高适", "贺知章", "李清照", "欧阳修", "杨万里", "范成大", "黄庭坚", "温庭筠", "韦应物", "刘长卿", "元稹", "贾岛", "孟郊",
                 "骆宾王", "王勃", "杨炯", "卢照邻", "陈子昂", "张九龄", "王之涣", "张籍", "王建", "李贺", "罗隐", "崔颢", "朱熹", "文天祥"}
 
-TASK_SCHEMA = pa.schema([("messages", pa.list_(pa.struct([("role", pa.string()), ("content", pa.string())]))), ("reward", pa.string()),
-                         ("answer", pa.string()), ("tests", pa.string()), ("form", pa.string()), ("domain", pa.string()), ("reference", pa.string()),
-                         ("tools", pa.list_(pa.string())), ("documents", pa.list_(pa.struct([("title", pa.string()), ("text", pa.string())]))),
-                         ("constraints", pa.string()), ("gym", pa.string()), ("entry", pa.string())])
+TASK_SCHEMA = pa.schema([
+    ("messages", pa.list_(pa.struct([("role", pa.string()), ("content", pa.string())]))),
+    ("reward", pa.string()),
+    ("answer", pa.string()),
+    ("tests", pa.string()),
+    ("form", pa.string()),
+    ("domain", pa.string()),
+    ("reference", pa.string()),
+    ("tools", pa.list_(pa.string())),
+    ("documents", pa.list_(pa.struct([("title", pa.string()), ("text", pa.string())]))),
+    ("constraints", pa.string()),
+    ("gym", pa.string()),
+    ("entry", pa.string()),
+    ("solution", pa.string()),
+    ("step_checks", pa.string()),
+    ("answerable", pa.bool_()),
+    ("false_premise", pa.bool_()),
+    ("premise_correction", pa.string()),
+    ("rubrics", pa.string()),
+    ("stage", pa.string()),
+    ("init_pass_rate", pa.float64()),
+])
 MOPD_SCHEMA = pa.schema([("messages", pa.list_(pa.struct([("role", pa.string()), ("content", pa.string())]))), ("domain", pa.string())])
 FIELDS = [f.name for f in TASK_SCHEMA if f.name not in ("messages", "reward")]
 
@@ -87,7 +105,7 @@ def _rows(name: str, pattern: str = "*.parquet") -> list[dict]:
 
 # ---------- 程序判分的题
 
-def math_pool(rnd: random.Random) -> list[dict]:
+def math_pool(rnd: random.Random, math_reward_kind: str = "math", max_bigmath: int = 20_000) -> list[dict]:
     out = []
     big = [r for r in _rows("bigmath") if r.get("answer") and len(str(r["answer"])) <= 30 and len(r["problem"]) <= 1500
            and r.get("llama8b_solve_rate") not in (None, "") and 0.2 <= float(r["llama8b_solve_rate"]) <= 0.95]
@@ -97,10 +115,124 @@ def math_pool(rnd: random.Random) -> list[dict]:
         for r in json.load(open(f, encoding="utf-8")):
             q, a = r.get("question_zh") or r.get("question"), r.get("answer_only") or str(r.get("answer", "")).rpartition("####")[2]
             if q and str(a).strip():
-                zh.append(dict(problem=q, answer=str(a).strip().replace(",", "")))
-    for rows, n in ((big, 20_000), (deep, 5_000), (zh, 7_500)):
+                zh.append(dict(problem=q, answer=str(a).strip().replace(",", ""), solution=r.get("solution") or r.get("answer")))
+    for rows, n in ((big, max_bigmath), (deep, 5_000), (zh, 7_500)):
         for r in rnd.sample(rows, min(n, len(rows))):
-            out.append(task(r["problem"] + MATH_HINT, "math", "数学", key=r["problem"], answer=str(r["answer"])))
+            sol = r.get("solution")
+            out.append(task(r["problem"] + MATH_HINT, math_reward_kind, "数学", key=r["problem"],
+                            answer=str(r["answer"]), solution=str(sol) if sol else None))
+    return out
+
+
+def math_steps_pool(rnd: random.Random, n: int = 1000) -> list[dict]:
+    """生成带精确 step_checks 依赖图的多步整数算术题，用于 math_steps 热身。"""
+    from training.rewards import math as math_reward_mod
+    out = []
+    for _ in range(n):
+        a, b = rnd.randint(10, 99), rnd.randint(5, 89)
+        c, d = rnd.randint(2, 12), rnd.randint(3, 50)
+        mode = rnd.randrange(2)
+        if mode == 0:
+            s1, s2 = a + b, (a + b) * c
+            ans = s2 - d
+            checks = [
+                {"a": str(a), "b": str(b), "op": "+", "requires": []},
+                {"a": str(s1), "b": str(c), "op": "*", "requires": [0]},
+                {"a": str(s2), "b": str(d), "op": "-", "requires": [1]},
+            ]
+            q = f"先算 {a} + {b}，再乘以 {c}，最后减去 {d}。请逐行写出每一步等式（如 x + y = z），最后在 \\boxed{{}} 里写出答案。"
+            sol = f"{a} + {b} = {s1}\n{s1} * {c} = {s2}\n{s2} - {d} = {ans}\n答案是 \\boxed{{{ans}}}"
+        else:
+            s1, s2 = a + b, c * d
+            ans = s1 + s2
+            checks = [
+                {"a": str(a), "b": str(b), "op": "+", "requires": []},
+                {"a": str(c), "b": str(d), "op": "*", "requires": []},
+                {"a": str(s1), "b": str(s2), "op": "+", "requires": [0, 1]},
+            ]
+            q = f"分别计算 {a} + {b} 与 {c} * {d}，然后把两个结果相加。请逐行写出每一步等式，并在 \\boxed{{}} 里写出最终答案。"
+            sol = f"{a} + {b} = {s1}\n{c} * {d} = {s2}\n{s1} + {s2} = {ans}\n答案是 \\boxed{{{ans}}}"
+        row = task(q, "math_steps", "数学", key=q, answer=str(ans), solution=sol,
+                   step_checks=json.dumps(checks, ensure_ascii=False))
+        # 验证生成的步骤依赖能拿满分
+        class _Stub:
+            def __init__(self, text): self.text = text
+        if math_reward_mod.process_reward(_Stub(sol), row) >= 0.99:
+            out.append(row)
+    return out
+
+
+def verify_code_task(code_str: str, tests_str: str, runner=None) -> bool:
+    """AceCoder 合成题入库自校验：参考解能全过且空实现过不了。"""
+    from training.rewards import code as code_reward
+    if code_reward.unsupported_reason({"tests": tests_str, "messages": []}) is not None:
+        return False
+    class _Stub:
+        def __init__(self, text): self.text = text
+    good_task = {"tests": tests_str, "messages": []}
+    ok_good = code_reward.evaluate_detailed(_Stub(f"```python\n{code_str}\n```"), good_task, runner=runner)["passed_all"]
+    ok_empty = code_reward.evaluate_detailed(_Stub("```python\npass\n```"), good_task, runner=runner)["passed_all"]
+    return bool(ok_good) and not bool(ok_empty)
+
+
+def build_acecoder_prompt(topic: str) -> str:
+    """生成给 Qwen4 合成 L2 函数级代码题 + assert 单元测试的提示词（AceCoder 思路）。"""
+    return (
+        f"请围绕「{topic}」设计一道入门到中等难度的 Python 函数编程题。\n"
+        "输出严格 JSON：{\"prompt\": \"题目描述（说明函数签名、输入输出与边界条件）\", "
+        "\"solution\": \"完整可运行的 Python 函数代码\", "
+        "\"tests\": \"8 到 12 行独立 Python assert 单元测试（包含空输入、负数、单元素等边界情况）\"}。"
+    )
+
+
+def code_assert_pool(raw_dir: Path | None = None, reward_kind: str = "code", verify: bool = False, runner=None) -> list[dict]:
+    """L1/L2 函数级 assert 代码题加载（MBPP / HumanEval / AceCoder 合成题目）。"""
+    from training.rewards import code as code_reward
+    root = Path(raw_dir) if raw_dir else (RL_RAW / "code_assert")
+    out = []
+    if not root.exists():
+        return out
+    for f in sorted(list(root.glob("*.parquet")) + list(root.glob("*.jsonl"))):
+        rows = pq.read_table(f).to_pylist() if f.suffix == ".parquet" else [json.loads(line) for line in open(f, encoding="utf-8") if line.strip()]
+        for r in rows:
+            prompt = (r.get("prompt") or r.get("question") or "").strip()
+            tests = (r.get("tests") or r.get("test") or "").strip()
+            sol = (r.get("solution") or r.get("code") or "").strip()
+            if not prompt or not tests:
+                continue
+            if code_reward.unsupported_reason({"tests": tests, "messages": []}) is not None:
+                continue
+            if verify and sol and not verify_code_task(sol, tests, runner=runner):
+                continue
+            ask = prompt + "\n\n请把完整的 Python 函数写在一个 ```python 代码块里。"
+            out.append(task(ask, reward_kind, "代码", key=prompt, tests=tests, solution=sol or None, stage="stage1_easy"))
+    return out
+
+
+def calibration_pool(paths: list[Path] | Path) -> list[dict]:
+    """从合成知识 / 假前提 / 虚构拒答数据构造 reward='calibration' 训练集。"""
+    src_list = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
+    out = []
+    for p in src_list:
+        if not p.exists():
+            continue
+        rows = pq.read_table(p).to_pylist() if p.suffix == ".parquet" else [json.loads(ln) for ln in open(p, encoding="utf-8") if ln.strip()]
+        for r in rows:
+            q = (r.get("question") or r.get("q") or "").strip()
+            if not q and r.get("messages"):
+                q = next((m["content"] for m in reversed(r["messages"]) if m.get("role") == "user"), "")
+            if not q:
+                continue
+            fp = bool(r.get("false_premise", False))
+            ans_flag = bool(r.get("answerable", not fp))
+            ans = r.get("answer") or r.get("a") or ""
+            out.append(task(
+                q, "calibration", "校准", key=q,
+                answer=str(ans) if ans else None,
+                answerable=ans_flag,
+                false_premise=fp,
+                premise_correction=str(r.get("premise_correction") or "") or None,
+            ))
     return out
 
 
@@ -364,7 +496,9 @@ def sft_signatures() -> set[str]:
     return sigs
 
 
-def build(seed: int = 0, scale: float = 1.0) -> dict:
+def build(seed: int = 0, scale: float = 1.0, math_reward_kind: str = "math",
+          include_math_steps: bool = False, include_code_assert: bool = False,
+          calibration_from: list[Path] | None = None) -> dict:
     """scale 把每种题的数量按比例缩小（试跑用）；评测题的数量不变。"""
     rnd = random.Random(seed)
     heldout = pq.read_table(DATA / "sft_heldout.parquet").to_pylist() if (DATA / "sft_heldout.parquet").exists() else []
@@ -372,10 +506,22 @@ def build(seed: int = 0, scale: float = 1.0) -> dict:
     for_judge, for_instruct = heldout[0::2], heldout[1::2]
     poems = _poems()
     sizes = {k: max(1, int(v * scale)) for k, v in SIZES.items()}
-    pools = {"math": math_pool(rnd), "code": code_pool("*train*.parquet"), "logic": logic_pool(sizes["logic"] + EVAL["logic"] * 2, seed),
+    pools = {"math": math_pool(rnd, math_reward_kind=math_reward_kind),
+             "code": code_pool("*train*.parquet"),
+             "logic": logic_pool(sizes["logic"] + EVAL["logic"] * 2, seed),
              "choice": choice_pool(), "instruct": instruct_pool(rnd, for_instruct), "reading": reading_pool(), "cloze": cloze_pool(rnd, poems),
              "agent": agent_pool(rnd, sizes["agent"] + EVAL["agent"] * 2), "general": general_pool(for_judge),
              "writing": writing_pool(sizes["writing"] + EVAL["writing"] * 2, seed), "poetry": poetry_pool(rnd, poems)}
+    if include_math_steps:
+        pools["math_steps"] = math_steps_pool(rnd, max(16, int(1000 * scale)))
+    if include_code_assert:
+        assert_rows = code_assert_pool()
+        if assert_rows:
+            pools["code"] = assert_rows + pools["code"]
+    if calibration_from:
+        cal_rows = calibration_pool(calibration_from)
+        if cal_rows:
+            pools["calibration"] = cal_rows
     code_eval = code_pool("codeforces*.parquet")  # 评测的编程题单独来自 Codeforces，和训练集分开
     seen = sft_signatures()
     rl, evaluation, stats = {}, [], {}
@@ -387,6 +533,8 @@ def build(seed: int = 0, scale: float = 1.0) -> dict:
                 seen.add(s)
                 unique.append(t)
         rnd.shuffle(unique)
+        ev_n = EVAL.get(kind, 50)
+        sz_n = sizes.get(kind, len(unique))
         if kind == "code" and code_eval:
             eval_candidates = []
             for t in code_eval:
@@ -395,10 +543,10 @@ def build(seed: int = 0, scale: float = 1.0) -> dict:
                     seen.add(s)
                     eval_candidates.append(t)
             rnd.shuffle(eval_candidates)
-            eval_part = eval_candidates[:EVAL[kind]]
-            train_part = unique[:sizes[kind]]
+            eval_part = eval_candidates[:ev_n]
+            train_part = unique[:sz_n]
         else:
-            eval_part, train_part = unique[:EVAL[kind]], unique[EVAL[kind]:EVAL[kind] + sizes[kind]]
+            eval_part, train_part = unique[:ev_n], unique[ev_n:ev_n + sz_n]
         evaluation += eval_part
         rl[kind] = train_part
         stats[kind] = dict(pool=len(pool), unique=len(unique), rl=len(train_part), eval=len(eval_part))
@@ -489,13 +637,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="RL 题目、评测题和 MOPD 提示")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--scale", type=float, default=1.0, help="每种题的数量乘这个数（试跑时用小一点）")
+    parser.add_argument("--math-reward", choices=["math", "math_strict", "math_verified"], default="math")
+    parser.add_argument("--include-math-steps", action="store_true")
+    parser.add_argument("--include-code-assert", action="store_true")
+    parser.add_argument("--calibration-from", nargs="*", type=Path, default=None)
     parser.add_argument('--zero-arithmetic', type=Path, help='Generate an independent arithmetic RL pilot in this directory')
     parser.add_argument('--easy',action='store_true',help='Single-digit addition/subtraction with document-style equation prompts')
     args = parser.parse_args(argv)
     if args.zero_arithmetic:
         result = build_zero_arithmetic(args.zero_arithmetic, args.seed, easy=args.easy)
         print(json.dumps(result, ensure_ascii=False));return result
-    result = build(args.seed, args.scale)
+    result = build(args.seed, args.scale, math_reward_kind=args.math_reward,
+                   include_math_steps=args.include_math_steps, include_code_assert=args.include_code_assert,
+                   calibration_from=args.calibration_from)
     print(f"{'题型':<10}{'原始':>8}{'去重后':>8}{'RL':>8}{'评测':>6}")
     for kind, s in result["kinds"].items():
         print(f"{kind:<10}{s['pool']:>8}{s['unique']:>8}{s['rl']:>8}{s['eval']:>6}")

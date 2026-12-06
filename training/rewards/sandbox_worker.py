@@ -2,6 +2,7 @@
 import ctypes
 import ctypes.util
 import errno
+import io
 import json
 import math
 import os
@@ -107,6 +108,7 @@ def main():
     profile_only = bool(payload.get('profile_only'))
     code = payload['code']
     tests = payload.get('tests') or ''
+    cases = payload.get('cases')
     sentinel = payload.get('sentinel') or ''
     del payload
     try:
@@ -127,6 +129,37 @@ def main():
         print(json.dumps(profile))
         return
     source = compile(code, '<candidate>', 'exec')
+    if cases is not None:
+        del code, tests
+        results = []
+        real_in, real_out, real_err = sys.stdin, sys.stdout, sys.stderr
+        for case_stdin in cases:
+            buf_in = io.StringIO(case_stdin)
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            sys.stdin, sys.stdout, sys.stderr = buf_in, buf_out, buf_err
+            ok = True
+            err_msg = ''
+            try:
+                exec(source, {'__name__': '__main__', '__builtins__': __builtins__})
+            except SystemExit as se:
+                ok = se.code in (0, None)
+                if not ok:
+                    err_msg = f'SystemExit({se.code})'
+            except Exception as exc:
+                ok = False
+                err_msg = f'{type(exc).__name__}: {exc}'
+            out_text = buf_out.getvalue()[:8192]
+            err_text = (buf_err.getvalue() + ('\n' + err_msg if err_msg else '')).strip()[:1000]
+            results.append({'ok': ok, 'output': out_text if ok else (out_text + '\n' + err_text).strip()})
+        sys.stdin, sys.stdout, sys.stderr = real_in, real_out, real_err
+        print(json.dumps({'results': results}, ensure_ascii=False), flush=True)
+        if done_fd >= 0 and sentinel:
+            try:
+                os.write(done_fd, sentinel.encode('utf-8'))
+            finally:
+                os.close(done_fd)
+        return
     harness = compile(tests, '<tests>', 'exec') if tests else None
     del code, tests
     namespace = {'__name__': '__main__', '__builtins__': __builtins__}

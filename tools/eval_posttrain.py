@@ -164,7 +164,7 @@ def main(argv=None):
     p.add_argument('--prompt-format', choices=('plain','chat'), default='chat'); p.add_argument('--tokenizer')
     p.add_argument('--allow-execution',action='store_true',help='Enable sandboxed code and agent verification')
     p.add_argument('--gpu-memory-fraction',type=float,default=0.)
-    p.add_argument('--judge-url',default='');p.add_argument('--judge-model',default='Qwen/Qwen3.8-27B-FP8')
+    p.add_argument('--judge-url',default='');p.add_argument('--judge-model',default='Qwen/Qwen4-35B-A3B-FP8')
     p.add_argument('--ungraded',action='store_true',help='Keep open-ended answers for semantic review without inventing correctness scores')
     p.add_argument('--reward-kinds',nargs='+',choices=KINDS)
     args = p.parse_args(argv)

@@ -185,7 +185,7 @@ def run(judge: Judge, per_domain: int = 12, seed: int = 0, out: Path | None = No
 def main(argv=None):
     parser = argparse.ArgumentParser(description="用好回答和弄坏的回答检查评审模型")
     parser.add_argument("--judge-url", default="http://127.0.0.1:8080/v1")
-    parser.add_argument("--judge-model", default="Qwen/Qwen3.8-27B-FP8")
+    parser.add_argument("--judge-model", default="Qwen/Qwen4-35B-A3B-FP8")
     parser.add_argument("--judge-workers", type=int, default=16, help="同时发几个请求；mlx_lm.server 一次只算一个，用 1–2")
     parser.add_argument("--judge-timeout", type=float, default=60.0)
     parser.add_argument("--per-domain", type=int, default=12)

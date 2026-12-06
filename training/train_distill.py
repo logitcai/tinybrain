@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from inference.template import ChatFormat
 from inference.tokenizer import DEFAULT_MODEL, Tokenizer
 
-from .rollout import collate, keep_fitting, sample_group
+from .rollout import collate, keep_fitting, sample_batch, sample_group
 from .trainer_utils import (add_optimizer_args, autocast, clip_gradients, find_stage, format_eta, load_checkpoint, load_model,
                             optimizers_from_args, pick_device, resume, restore_rng, rng_state,
                             save_checkpoint, set_lr_scale, setup_device, step_optimizers)
@@ -85,6 +85,7 @@ def train(cfg) -> dict:
     student = load_model(Path(cfg.init), device)
     student.gradient_checkpointing = device.type == 'cuda'
     student.checkpoint_policy = 'selective'
+    student.engram_dropout_enabled = bool(getattr(cfg, "keep_engram_dropout", False))
     teachers = {d: load_model(Path(p), device).eval() for d, p in cfg.teachers.items()}
     for network in [student, *teachers.values()]:
         for block in network.blocks:
@@ -104,6 +105,7 @@ def train(cfg) -> dict:
                                      encoding="utf-8")
     rng = np.random.default_rng(cfg.seed)
     gen = torch.Generator(device=device).manual_seed(cfg.seed) if device.type in ('cpu', 'cuda') else None
+    teacher_pass_cache: dict[tuple[str, str], bool] = {}
     if cfg.resume:
         state = load_checkpoint(out / 'ckpt.pt', torch.device('cpu'), mmap=True)
         previous = state.get('distill_config', {})
@@ -126,38 +128,101 @@ def train(cfg) -> dict:
             t0 = time.perf_counter()
             set_lr_scale(optimizers, cfg.lr_mult * min(1.0, (step + 1) / max(1, cfg.warmup_steps)))
             batch = [prompts[i] for i in rng.choice(len(prompts), size=min(cfg.prompts_per_step, len(prompts)), replace=False)]
-            by_domain = {}
-            for p in batch:
+            fast_flag = False if cfg.eager_rollout else None
+            if getattr(cfg, "batched_rollout", True) and not cfg.eager_rollout and len(batch) > 1:
                 with autocast(device):
-                    by_domain.setdefault(p["teacher"], []).extend(sample_group(student, fmt, p["messages"], cfg.samples_per_prompt, cfg.max_new,
-                                                                              cfg.temperature, None, gen,fast=False if cfg.eager_rollout else None))
-            n_tokens = sum(sum(e.learn) for eps in by_domain.values() for e in eps)
-            if not n_tokens:raise ValueError('MOPD rollout contains no response tokens')
+                    sampled_groups = sample_batch(student, fmt, [p["messages"] for p in batch], cfg.samples_per_prompt,
+                                                  cfg.max_new, cfg.temperature, None, gen, fast=fast_flag)
+            else:
+                sampled_groups = []
+                for p in batch:
+                    with autocast(device):
+                        sampled_groups.append(sample_group(student, fmt, p["messages"], cfg.samples_per_prompt, cfg.max_new,
+                                                           cfg.temperature, None, gen, fast=fast_flag))
+
+            ep_weights_by_prompt = [[1.0] * len(g) for g in sampled_groups]
+            opdvr_metrics = {}
+            if getattr(cfg, "opdvr", False):
+                from . import train_rl as rl_mod
+                verif_indices = [i for i, p in enumerate(batch) if p.get("reward") in rl_mod.PROGRAM_REWARDS]
+                if verif_indices:
+                    v_tasks = [batch[i] for i in verif_indices]
+                    v_groups = [sampled_groups[i] for i in verif_indices]
+                    v_rewards = rl_mod.score(v_tasks, v_groups, code_workers=getattr(cfg, "code_workers", 4),
+                                             code_partial_reward=False)
+                    passed_cnt = total_v = gated_zero = 0
+                    for idx_in_v, (bi, task, grp, rs) in enumerate(zip(verif_indices, v_tasks, v_groups, v_rewards)):
+                        need_teacher = any(r < 1.0 - 1e-6 for r in rs) and not getattr(cfg, "opdvr_skip_teacher_check", False)
+                        t_ok = True
+                        if need_teacher:
+                            t_key = (task["teacher"], json.dumps(task["messages"], sort_keys=True, ensure_ascii=False))
+                            if t_key not in teacher_pass_cache:
+                                teacher_m = teachers[task["teacher"]]
+                                t_grp = rl_mod._rollout_tasks(
+                                    teacher_m, fmt, [task], 1, cfg.max_new, 2,
+                                    0.0, None, None, batched=False, eager=cfg.eager_rollout,
+                                    device=device, micro_batch=1, return_logprobs=False,
+                                )[0]
+                                t_score = rl_mod.score([task], [t_grp], code_workers=getattr(cfg, "code_workers", 4),
+                                                       code_partial_reward=False)[0][0]
+                                teacher_pass_cache[t_key] = bool(t_score >= 1.0 - 1e-6)
+                            t_ok = teacher_pass_cache[t_key]
+                        for ei, r in enumerate(rs):
+                            total_v += 1
+                            if r >= 1.0 - 1e-6:
+                                passed_cnt += 1
+                                ep_weights_by_prompt[bi][ei] = float(getattr(cfg, "opdvr_correct_weight", 0.2))
+                            else:
+                                w = 1.0 if t_ok else 0.0
+                                if w == 0.0:
+                                    gated_zero += 1
+                                ep_weights_by_prompt[bi][ei] = w
+                    opdvr_metrics["opdvr_student_acc"] = round(passed_cnt / max(1, total_v), 4)
+                    opdvr_metrics["opdvr_gated_fraction"] = round(gated_zero / max(1, total_v), 4)
+
+            by_domain: dict[str, list[tuple]] = {}
+            for p, grp, ws in zip(batch, sampled_groups, ep_weights_by_prompt):
+                by_domain.setdefault(p["teacher"], []).extend(zip(grp, ws))
+            n_tokens = sum(sum(e.learn) for items in by_domain.values() for e, _ in items)
+            if not n_tokens:
+                raise ValueError('MOPD rollout contains no response tokens')
+            weight_denom = sum(sum(e.learn) * w for items in by_domain.values() for e, w in items)
+            if weight_denom <= 0:
+                weight_denom = float(n_tokens)
+
             student.train()
             total, per_domain = 0.0, {}
-            for domain, episodes in by_domain.items():
+            has_nonzero_grad = False
+            for domain, items in by_domain.items():
                 kl_sum = 0.0
-                for start in range(0, len(episodes), cfg.micro_batch):
-                    x, y, learn = collate(episodes[start:start + cfg.micro_batch], device)
+                dom_tokens = max(1, sum(sum(e.learn) for e, _ in items))
+                for start in range(0, len(items), cfg.micro_batch):
+                    sub = items[start:start + cfg.micro_batch]
+                    eps = [e for e, _ in sub]
+                    ws = torch.tensor([w for _, w in sub], device=device, dtype=torch.float32)
+                    x, y, learn = collate(eps, device)
                     with autocast(device):
                         s_logits = student(x).logits
                         with torch.no_grad():
                             t_logits = teachers[domain](x).logits
-                    # Prompt and padding positions have no objective. Select
-                    # response rows before allocating FP32 vocabulary tensors.
                     kl = reverse_kl(s_logits[learn], t_logits[learn])
-                    loss = kl.sum() / max(1, n_tokens)
-                    loss.backward()
-                    kl_sum += kl.sum().item()
-                    del s_logits,t_logits,kl,loss
+                    tok_w = ws[:, None].expand_as(learn)[learn]
+                    loss = (kl * tok_w).sum() / weight_denom
+                    if ws.max().item() > 0:
+                        loss.backward()
+                        has_nonzero_grad = True
+                    kl_sum += float((kl * tok_w).sum().item())
+                    del s_logits, t_logits, kl, loss
                 total += kl_sum
-                per_domain[domain] = round(kl_sum / max(1, sum(sum(e.learn) for e in episodes)), 4)
+                per_domain[domain] = round(kl_sum / dom_tokens, 4)
             if not math.isfinite(total):
                 raise RuntimeError(f"第 {step} 步的 KL 变成了 {total}")
-            clip_gradients(student.parameters(), cfg.clip_grad)
-            step_optimizers(optimizers)
-            stats = dict(step=step + 1, kl=round(total / max(1, n_tokens), 4), by_domain=per_domain, response_tokens=n_tokens,
-                         lr_scale=min(1.0,(step+1)/max(1,cfg.warmup_steps)),lr_mult=cfg.lr_mult,step_s=round(time.perf_counter() - t0, 1))
+            if has_nonzero_grad:
+                clip_gradients(student.parameters(), cfg.clip_grad)
+                step_optimizers(optimizers)
+            stats = dict(step=step + 1, kl=round(total / max(1.0, weight_denom), 4), by_domain=per_domain, response_tokens=n_tokens,
+                         lr_scale=min(1.0,(step+1)/max(1,cfg.warmup_steps)),lr_mult=cfg.lr_mult,step_s=round(time.perf_counter() - t0, 1),
+                         **opdvr_metrics)
             log.write(json.dumps(stats, ensure_ascii=False) + "\n")
             log.flush()
             if (step + 1) % cfg.log_every == 0 or step + 1 == cfg.steps:
@@ -228,8 +293,14 @@ def parse_args(argv=None):
     g.add_argument("--seed", type=int, default=0)
     g.add_argument('--eager-rollout',action='store_true',help='Use ordinary decoding for short diagnostics')
 
-    g = p.add_argument_group("训练")
+    g = p.add_argument_group("训练与 OPDVR")
     g.add_argument("--warmup-steps", type=int, default=5)
+    g.add_argument("--keep-engram-dropout", action="store_true", help="蒸馏期间保留 engram_dropout（默认关闭，消除 train-inference 错配）")
+    g.add_argument("--batched-rollout", action=argparse.BooleanOptionalAction, default=True, help="跨 prompt 零填充合并采样")
+    g.add_argument("--opdvr", action="store_true", help="启用 OPDVR（可验证奖励门控在线蒸馏）")
+    g.add_argument("--opdvr-correct-weight", type=float, default=0.2, help="学生已经做对时保留的蒸馏 KL 权重")
+    g.add_argument("--opdvr-skip-teacher-check", action="store_true", help="跳过老师正确性复核（默认对学生错题复核老师是否做对）")
+    g.add_argument("--code-workers", type=int, default=4, help="OPDVR 代码验算并发数")
     add_optimizer_args(p, lr_mult=0.05)
 
     g = p.add_argument_group("记录、存档和硬件")

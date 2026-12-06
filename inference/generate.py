@@ -59,11 +59,37 @@ def sample_next(logits: torch.Tensor, temperature: float = 1.0, top_k: int | Non
 _FAST = weakref.WeakKeyDictionary()  # 每个模型一个 FastGenerator，编译过的那一步只编一次
 
 
+def sampling_logprob(logits: torch.Tensor, token: torch.Tensor, temperature: float = 1.0, top_k: int | None = None,
+                     top_p: float | None = None) -> torch.Tensor:
+    """精确计算所采样词在采样分布（temperature / top_k / top_p）下的对数概率，形状 (B,)。"""
+    if temperature < 0:
+        raise ValueError(f"temperature 不能为负数，收到 {temperature}")
+    if temperature == 0:
+        return torch.zeros(logits.size(0), dtype=torch.float32, device=logits.device)
+    logits = logits.float() / temperature
+    if top_k is not None:
+        if top_k <= 0:
+            raise ValueError(f"top_k 必须是正整数，收到 {top_k}")
+        values, indices = logits.topk(min(top_k, logits.size(-1)), dim=-1)
+        logits = torch.full_like(logits, float("-inf")).scatter(-1, indices, values)
+    if top_p is not None:
+        if not 0.0 <= top_p <= 1.0:
+            raise ValueError(f"top_p 必须在 [0, 1] 之间，收到 {top_p}")
+        ordered, order = logits.sort(dim=-1, descending=True)
+        probs = F.softmax(ordered, dim=-1)
+        drop = probs.cumsum(dim=-1) - probs > top_p
+        logits = logits.masked_fill(drop.scatter(-1, order, drop), float("-inf"))
+    logp = F.log_softmax(logits, dim=-1)
+    idx = token if token.ndim == 2 else token.unsqueeze(-1)
+    return logp.gather(-1, idx).squeeze(-1)
+
+
 @torch.no_grad()
 def generate(model: LanguageModel, idx: torch.Tensor, max_new_tokens: int, temperature: float = DEFAULT_TEMPERATURE, top_k: int | None = DEFAULT_TOP_K,
              top_p: float | None = None, eos_id: int | Iterable[int] | None = None, generator: torch.Generator | None = None,
-             fast: bool | None = None) -> torch.Tensor:
-    """idx: (B, T) 的提示。返回提示加上新生成的词。到了长度上限，或者每一行都出过停止符（eos_id，可以给一个或几个），就停。
+             fast: bool | None = None, return_logprobs: bool = False):
+    """idx: (B, T) 的提示。返回提示加上新生成的词（return_logprobs=True 时返回 (idx, logprobs)）。
+    到了长度上限，或者每一行都出过停止符（eos_id，可以给一个或几个），就停。
     已经停下的行后面还会接着采样（为了整批一起算），用的时候按第一个停止符截断。
     fast：用预分配缓存 + 编译的快速路径（inference.fast）；不指定时 CUDA 上用，别的设备不用。两条路径结果一样。"""
     if fast if fast is not None else idx.device.type == "cuda":
@@ -72,7 +98,8 @@ def generate(model: LanguageModel, idx: torch.Tensor, max_new_tokens: int, tempe
         gen = _FAST.get(model)
         if gen is None:
             gen = _FAST[model] = FastGenerator(model)
-        return gen.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k, top_p=top_p, eos_id=eos_id, generator=generator)
+        return gen.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k, top_p=top_p, eos_id=eos_id,
+                            generator=generator, return_logprobs=return_logprobs)
     was_training = model.training
     model.eval()
     try:
@@ -80,14 +107,20 @@ def generate(model: LanguageModel, idx: torch.Tensor, max_new_tokens: int, tempe
         done = torch.zeros(idx.size(0), dtype=torch.bool, device=idx.device)
         stops = None if eos_id is None else torch.tensor([eos_id] if isinstance(eos_id, int) else list(eos_id), device=idx.device)
         step = idx
+        lps = [] if return_logprobs else None
         for _ in range(min(max_new_tokens, model.cfg.max_seq_len - idx.size(1))):
             logits = model(step, state=state).logits[:, -1]
             step = sample_next(logits, temperature, top_k, top_p, generator)
+            if lps is not None:
+                lps.append(sampling_logprob(logits, step, temperature, top_k, top_p))
             idx = torch.cat([idx, step], dim=1)
             if stops is not None:
                 done |= torch.isin(step.squeeze(1), stops)
                 if done.all():
                     break
+        if return_logprobs:
+            lp = torch.stack(lps, dim=1) if lps else torch.zeros((idx.size(0), 0), dtype=torch.float32, device=idx.device)
+            return idx, lp
         return idx
     finally:
         model.train(was_training)

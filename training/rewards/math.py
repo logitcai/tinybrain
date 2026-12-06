@@ -70,13 +70,148 @@ def as_number(ans: str) -> Fraction | None:
         return None
 
 
+_LARGE_EXP_RE = re.compile(r"(?:\*\*|\^)\s*\{?\s*(\d{3,})")
+
+
+def _replace_frac_sqrt(expr: str) -> str:
+    """递归把 \\frac{a}{b} 和 \\sqrt{a} 展开成标准代数表达式。"""
+    s = expr
+    for cmd in ("\\dfrac", "\\tfrac", "\\frac"):
+        while cmd + "{" in s:
+            idx = s.find(cmd + "{")
+            def grab(start):
+                depth, i = 0, start
+                while i < len(s):
+                    if s[i] == "{":
+                        depth += 1
+                    elif s[i] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return s[start + 1:i], i + 1
+                    i += 1
+                return None, -1
+            num, nxt = grab(idx + len(cmd))
+            if nxt < 0 or nxt >= len(s) or s[nxt] != "{":
+                break
+            den, end = grab(nxt)
+            if end < 0:
+                break
+            s = s[:idx] + f"(({num})/({den}))" + s[end:]
+    while "\\sqrt[" in s:
+        m = re.search(r"\\sqrt\[([^\]]+)\]\{", s)
+        if not m:
+            break
+        n_root = m.group(1)
+        start = m.end() - 1
+        depth, i = 0, start
+        while i < len(s):
+            if s[i] == "{":
+                depth += 1
+            elif s[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    s = s[:m.start()] + f"(({s[start + 1:i]})**(1/({n_root})))" + s[i + 1:]
+                    break
+            i += 1
+        else:
+            break
+    while "\\sqrt{" in s:
+        idx = s.find("\\sqrt{")
+        depth, i = 0, idx + 5
+        while i < len(s):
+            if s[i] == "{":
+                depth += 1
+            elif s[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    s = s[:idx] + f"sqrt({s[idx + 6:i]})" + s[i + 1:]
+                    break
+            i += 1
+        else:
+            break
+    # \sqrt 2 -> sqrt(2)
+    s = re.sub(r"\\sqrt\s*([A-Za-z0-9]+)", r"sqrt(\1)", s)
+    return s
+
+
+def _latex_to_sympy_str(ans: str) -> str:
+    s = (ans or "").strip().strip("$。.，, ")
+    s = re.sub(r"\\(?:text|mathrm|mathbf)\{([^}]*)\}", r"\1", s)
+    s = s.replace("\\left", "").replace("\\right", "").replace("\\!", "").replace("\\,", " ")
+    s = s.replace("×", "*").replace("\\times", "*").replace("\\cdot", "*").replace("÷", "/").replace("−", "-")
+    s = _replace_frac_sqrt(s)
+    s = re.sub(r"\\pi\b", "pi", s)
+    s = s.replace("{", "(").replace("}", ")")
+    return s.strip()
+
+
+def _parse_sympy(expr: str):
+    import sympy as sp
+    from sympy.parsing.sympy_parser import (
+        convert_xor,
+        implicit_multiplication_application,
+        parse_expr,
+        standard_transformations,
+    )
+
+    s = _latex_to_sympy_str(expr)
+    if not s or len(s) > 120 or _LARGE_EXP_RE.search(s):
+        return None
+    if re.search(r"[^A-Za-z0-9_+\-*/^().,\s]", s):
+        return None
+    local_dict = {"sqrt": sp.sqrt, "pi": sp.pi, "E": sp.E, "e": sp.E, "i": sp.I, "I": sp.I,
+                  "sin": sp.sin, "cos": sp.cos, "tan": sp.tan, "log": sp.log, "ln": sp.log, "Abs": sp.Abs}
+    transforms = standard_transformations + (implicit_multiplication_application, convert_xor)
+    return parse_expr(s, local_dict=local_dict, transformations=transforms, evaluate=True)
+
+
+def _expr_equiv(a_str: str, b_str: str) -> bool:
+    import sympy as sp
+    e1, e2 = _parse_sympy(a_str), _parse_sympy(b_str)
+    if e1 is None or e2 is None:
+        return False
+    diff = e1 - e2
+    if not getattr(diff, "free_symbols", set()):
+        try:
+            v = complex(diff.evalf(30))
+            if abs(v) < 1e-9:
+                return True
+        except Exception:
+            pass
+    try:
+        return bool(sp.simplify(diff) == 0)
+    except Exception:
+        return False
+
+
+def symbolic_equal(got: str | None, want: str) -> bool:
+    """用 SymPy 检查符号代数等价（例如 \\sqrt{8} == 2\\sqrt{2}、x+1 == 1+x、\\frac{\\pi}{2} == \\pi/2）。"""
+    if got is None or not want:
+        return False
+    g, w = str(got).strip(), str(want).strip()
+    if len(g) > 120 or len(w) > 120:
+        return False
+    try:
+        # 逗号分隔的多答案/列表：按顺序逐项等价，或集合等价
+        if "," in g and "," in w:
+            gs = [p.strip() for p in g.strip("()[]").split(",")]
+            ws = [p.strip() for p in w.strip("()[]").split(",")]
+            if len(gs) == len(ws) and all(_expr_equiv(x, y) for x, y in zip(gs, ws)):
+                return True
+        return _expr_equiv(g, w)
+    except Exception:
+        return False
+
+
 def same_answer(got: str | None, want: str) -> bool:
     if got is None:
         return False
     a, b = as_number(got), as_number(want)
     if a is not None and b is not None:
         return a == b
-    return normalize(got) == normalize(want)
+    if normalize(got) == normalize(want):
+        return True
+    return symbolic_equal(got, want)
 
 
 def reward(episode, task) -> float:
@@ -137,3 +272,15 @@ def step_credit(text, task):
 
 def process_reward(episode, task):
     return .7 * strict_reward(episode, task) + .3 * step_credit(episode.text, task)
+
+
+def verified_reward(episode, task) -> float:
+    """严格答案抽取 + SymPy 符号等价验证（禁用兜底末位数字蒙分）。"""
+    return strict_reward(episode, task)
+
+
+def tir_reward(episode, task) -> float:
+    """数学 Python 工具集成推理（math_tir）奖励：严格答案正确（含 SymPy 等价）- 格式损坏调用惩罚。"""
+    correct = strict_reward(episode, task)
+    broken = sum(len(t.get("broken", [])) for t in getattr(episode, "turns", []))
+    return correct - 0.1 * broken

@@ -55,17 +55,27 @@ SPECS = {
 }
 
 
+TIR_SYSTEM_PROMPT = (
+    "你可以使用 Python / 计算器工具辅助计算。先把问题拆成数学关系，写出简短准确的 Python 代码计算中间结果，"
+    "最后务必把最终答案写在 \\boxed{} 里。\n"
+    '需要工具时输出调用 JSON：{"name": 工具名, "arguments": {…}}，工具结果会作为下一轮提供给你。'
+)
+
+
 class ToolEnv:
-    def __init__(self, task: dict | None = None, python_timeout: float = 5.0):
+    def __init__(self, task: dict | None = None, python_timeout: float = 5.0, mode: str = "agent"):
         task = task or {}
         self.allowed = set(task.get("tools") or SPECS)
         self.documents = task.get("documents") or []
         self.python_timeout = python_timeout
+        self.mode = mode
         self.calls = 0
 
     def describe(self) -> str:
         """放进 system 提示里的工具说明。"""
         specs = {name: SPECS[name] for name in SPECS if name in self.allowed}
+        if self.mode == "math_tir":
+            return TIR_SYSTEM_PROMPT + "\n" + json.dumps(specs, ensure_ascii=False)
         return ("你可以调用下面的工具。需要工具时只输出调用 JSON：{\"name\": 工具名, \"arguments\": {…}}，也支持训练中的工具调用标记。工具的结果会作为下一轮给你，再根据结果回答。\n"
                 + json.dumps(specs, ensure_ascii=False))
 
